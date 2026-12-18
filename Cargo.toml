@@ -1,0 +1,46 @@
+[package]
+name = "bing-dynamic-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Daily Bing wallpaper, re-lit by a local AI model for every time of day, switched by the sun."
+license = "MIT"
+
+[[bin]]
+name = "bing-dynamic-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+log = "0.4"
+simplelog = "0.12"
+ureq = { version = "3", default-features = false, features = ["native-tls", "json", "gzip"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+hex = "0.4"
+dirs = "6"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_extras = { version = "0.31", features = ["image", "file"] }
+candle-core = "0.9"
+candle-nn = "0.9"
+candle-transformers = "0.9"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.20"
+winreg = "0.55"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_Security",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

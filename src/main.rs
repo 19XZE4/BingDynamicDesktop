@@ -1,0 +1,106 @@
+// No console window on Windows; it's a tray app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+//! Bing Dynamic Desktop: downloads Bing's image of the day, makes a version of it for each of
+//! 11 times of day with a local AI model, and switches the wallpaper as the sun moves.
+//!
+//! Usage:
+//!   bing-dynamic-desktop               start in the tray (or open settings if already running)
+//!   bing-dynamic-desktop --background  start in the tray; do nothing if already running
+//!   bing-dynamic-desktop --settings    open the settings window
+//!   bing-dynamic-desktop --once        run today's download + generation, then exit
+//!   bing-dynamic-desktop --schedule    print today's schedule, then exit
+
+mod bing;
+mod classify;
+mod config;
+mod daemon;
+mod engine;
+mod geocode;
+mod grade;
+mod hardware;
+mod net;
+mod paths;
+mod phases;
+mod pipeline;
+mod settings;
+mod solar;
+mod status;
+#[cfg(windows)]
+mod tray;
+mod winsys;
+
+use simplelog::{ConfigBuilder, LevelFilter, WriteLogger};
+
+fn init_logging(name: &str) {
+    paths::ensure_dirs();
+    let file = paths::data_dir().join(name);
+    // Keep the log from growing forever.
+    if std::fs::metadata(&file).map(|m| m.len() > 5_000_000).unwrap_or(false) {
+        let _ = std::fs::rename(&file, file.with_extension("old.log"));
+    }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        let cfg = ConfigBuilder::new().set_time_offset_to_local().unwrap_or_else(|b| b).build();
+        let _ = WriteLogger::init(LevelFilter::Info, cfg, f);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+
+    if has("--settings") {
+        init_logging("settings.log");
+        if let Err(e) = settings::run() {
+            log::error!("Settings window failed: {e}");
+        }
+        return;
+    }
+    if has("--schedule") {
+        let cfg = config::Config::load();
+        for ev in solar::today(&cfg, chrono::Utc::now()) {
+            println!("{}  {}", ev.when.with_timezone(&chrono::Local).format("%H:%M"), ev.phase);
+        }
+        return;
+    }
+    init_logging("app.log");
+    if let Some(i) = args.iter().position(|a| a == "--process-folder") {
+        // Testing aid: make the variants for an existing folder holding original.jpg.
+        let folder = std::path::PathBuf::from(args.get(i + 1).cloned().unwrap_or_default());
+        let cfg = config::Config::load();
+        if let Err(e) = pipeline::process_day(&cfg, &folder, &status::new_shared()) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if has("--once") {
+        let cfg = config::Config::load();
+        let shared = status::new_shared();
+        if let Err(e) = pipeline::run_daily(&cfg, &shared, has("--force")) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if !winsys::acquire_single_instance() {
+        if !has("--background") {
+            daemon::open_settings();
+        }
+        return;
+    }
+    log::info!("Starting Bing Dynamic Desktop {}", env!("CARGO_PKG_VERSION"));
+    let d = daemon::Daemon::new();
+    #[cfg(windows)]
+    tray::run(d);
+    #[cfg(not(windows))]
+    {
+        // Development on other systems: no tray, just keep ticking.
+        let mut d = d;
+        loop {
+            d.tick();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
