@@ -140,11 +140,13 @@ impl Config {
     }
 
     /// Format "HH:MM" (or a time inside a longer text) for the chosen clock.
+#[allow(dead_code)] // kept for the tray and tests
     pub fn clock(&self, minutes: u32) -> String {
         fmt_clock(minutes, self.clock_12h)
     }
 }
 
+#[allow(dead_code)] // kept for the tray and tests
 pub fn fmt_clock(minutes: u32, twelve: bool) -> String {
     let m = minutes % 1440;
     let (h, mm) = (m / 60, m % 60);
