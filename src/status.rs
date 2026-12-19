@@ -40,6 +40,9 @@ pub struct Status {
     pub version: String,
     /// A downloaded update waiting for the window to close before it's installed.
     pub update_ready: String,
+    /// Answer to "Check for new picture" (e.g. "Got a new picture"), and when it came (Unix secs).
+    pub check_result: String,
+    pub check_at: u64,
 }
 
 pub type Shared = Arc<Mutex<Status>>;

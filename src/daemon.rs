@@ -9,7 +9,7 @@ use chrono::{Local, Utc};
 
 use crate::config::Config;
 use crate::status::{self, Shared};
-use crate::{engine, hardware, paths, phases, pipeline, solar, update, winsys};
+use crate::{bing, engine, hardware, paths, phases, pipeline, solar, sources, update, winsys};
 
 const BING_CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10 * 60);
@@ -35,6 +35,8 @@ pub struct Daemon {
     next_update_check: Instant,
     /// A downloaded update waiting for a quiet moment to be installed.
     ready_update: Option<(String, PathBuf)>,
+    /// "Check for new picture" is waiting for the worker: the newest day folder before it ran.
+    check_pending: Option<Option<PathBuf>>,
     /// Set when the background app should close (after an update, or the "quit" command).
     pub quit_requested: bool,
 }
@@ -66,6 +68,7 @@ impl Daemon {
             next_update_check: Instant::now()
                 + if update::test_url().is_some() { Duration::from_secs(5) } else { FIRST_UPDATE_CHECK },
             quit_requested: false,
+            check_pending: None,
         }
     }
 
@@ -186,6 +189,7 @@ impl Daemon {
                     self.start_update(true)
                 }
                 "refresh" => self.start_update(false),
+                "check" => self.check_now(),
                 "hold" => {
                     let p = PathBuf::from(arg);
                     if p.exists() {
@@ -299,6 +303,22 @@ impl Daemon {
                 let ok = self.worker.take().unwrap().join().unwrap_or(false);
                 self.next_bing_check = now + if ok { BING_CHECK_EVERY } else { RETRY_AFTER_ERROR };
                 self.next_wallpaper_check = now;
+                if let Some(before) = self.check_pending.take() {
+                    let after = bing::local_days().into_iter().next();
+                    let text = if !ok && after == before {
+                        let err = self.status.lock().unwrap().last_error.clone();
+                        if err.is_empty() { "Couldn't check right now".to_string() } else { err }
+                    } else if after != before {
+                        "Got a new picture".to_string()
+                    } else {
+                        "No new picture yet".to_string()
+                    };
+                    let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    status::update(&self.status, |s| {
+                        s.check_result = text;
+                        s.check_at = at;
+                    });
+                }
             }
         }
 
@@ -383,6 +403,43 @@ impl Daemon {
                 }
             }
         }));
+    }
+
+    /// "Check for new picture": look for today's picture now. With the AI running that's the
+    /// normal daily job; while it's paused (or waiting for the charger) only the download runs.
+    fn check_now(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let before = bing::local_days().into_iter().next();
+        if self.blocked().is_none() {
+            self.start_update(false);
+        } else {
+            let cfg = self.cfg.clone();
+            let shared = self.status.clone();
+            self.worker = Some(std::thread::spawn(move || {
+                status::update(&shared, |s| {
+                    s.busy = true;
+                    s.activity = format!("Checking {} for today's picture", sources::label(&cfg.source));
+                });
+                let ok = match sources::fetch_today(&cfg) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        log::warn!("Check for a new picture failed: {e:#}");
+                        status::update(&shared, |s| s.last_error = format!("{e:#}"));
+                        false
+                    }
+                };
+                status::update(&shared, |s| {
+                    s.busy = false;
+                    s.activity = if cfg.ai_paused { "Paused".into() } else { "Waiting for the charger".into() };
+                });
+                ok
+            }));
+        }
+        if self.worker.is_some() {
+            self.check_pending = Some(before);
+        }
     }
 
     /// Ask Bing for today's image; the worker skips everything that's already done, so this

@@ -357,23 +357,43 @@ pub fn run() -> anyhow::Result<()> {
             std::thread::spawn(move || responder.respond(serve_image(&uri)));
         })
         .invoke_handler(tauri::generate_handler![snapshot, save_config, command, lookup_zip, pick_folder, test_source, open_folder, update_start, update_cancel, open_url])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                save_geometry(window);
+            }
+        })
         .setup(|app| {
+            let saved = load_geometry();
+            let (w, h) = saved.as_ref().map(|g| (g.w.max(960.0), g.h.max(640.0))).unwrap_or((1280.0, 800.0));
             let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Bing Dynamic Desktop")
-                .inner_size(1280.0, 800.0)
+                .inner_size(w, h)
                 .min_inner_size(960.0, 640.0)
                 .decorations(false)
                 .background_color(tauri::window::Color(11, 13, 18, 255))
                 // Keep the web view's cache with the app's other data (the app is portable).
                 .data_directory(paths::data_dir().join("webview"))
                 .resizable(true)
-                .center()
                 .visible(true);
+            let win = match &saved {
+                Some(g) => win.position(g.x, g.y),
+                None => win.center(),
+            };
             // Windows 10/11 draws a thin border, rounded corners and a shadow round frameless
             // windows when asked to.
             #[cfg(any(windows, target_os = "macos"))]
             let win = win.shadow(true);
             let w = win.build()?;
+            if let Some(g) = &saved {
+                // Opened where it was last closed, unless that spot is off every screen now
+                // (a monitor was unplugged).
+                if !on_a_screen(&w) {
+                    let _ = w.center();
+                }
+                if g.maximized {
+                    let _ = w.maximize();
+                }
+            }
             let _ = w.set_focus();
             let _ = app.get_webview_window("main");
             Ok(())
@@ -396,4 +416,54 @@ fn missing_webview2() {
     if answer == IDYES {
         winsys::open_url("https://developer.microsoft.com/microsoft-edge/webview2/");
     }
+}
+
+/// Where the window was when it was last closed (logical pixels), in data/window.json.
+#[derive(Serialize, serde::Deserialize)]
+struct Geometry {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    maximized: bool,
+}
+
+fn geometry_file() -> PathBuf {
+    paths::data_dir().join("window.json")
+}
+
+fn load_geometry() -> Option<Geometry> {
+    let g: Geometry = serde_json::from_str(&std::fs::read_to_string(geometry_file()).ok()?).ok()?;
+    (g.w.is_finite() && g.h.is_finite() && g.x.is_finite() && g.y.is_finite() && g.w > 0.0 && g.h > 0.0).then_some(g)
+}
+
+fn save_geometry(win: &tauri::Window) {
+    let maximized = win.is_maximized().unwrap_or(false);
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let mut g = load_geometry().unwrap_or(Geometry { x: 0.0, y: 0.0, w: 1280.0, h: 800.0, maximized });
+    g.maximized = maximized;
+    // Keep the last normal size and place when it's closed maximised or minimised.
+    if !maximized && !win.is_minimized().unwrap_or(false) {
+        if let (Ok(p), Ok(s)) = (win.outer_position(), win.inner_size()) {
+            g.x = p.x as f64 / scale;
+            g.y = p.y as f64 / scale;
+            g.w = s.width as f64 / scale;
+            g.h = s.height as f64 / scale;
+        }
+    }
+    if let Ok(text) = serde_json::to_string(&g) {
+        let _ = std::fs::write(geometry_file(), text);
+    }
+}
+
+/// True when the window's title area is on one of the connected screens.
+fn on_a_screen(win: &tauri::WebviewWindow) -> bool {
+    let (Ok(p), Ok(s)) = (win.outer_position(), win.outer_size()) else { return true };
+    let (cx, cy) = (p.x + s.width as i32 / 2, p.y + 20);
+    win.available_monitors().map(|ms| {
+        ms.iter().any(|m| {
+            let (mp, sz) = (m.position(), m.size());
+            cx >= mp.x && cx < mp.x + sz.width as i32 && cy >= mp.y && cy < mp.y + sz.height as i32
+        })
+    }).unwrap_or(true)
 }

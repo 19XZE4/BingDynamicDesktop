@@ -188,6 +188,7 @@ function App() {
   const saveTimer = useRef(null);
   const saving = useRef(Promise.resolve());
   const seq = useRef(0);
+  const lastKey = useRef('');
   const cfgRef = useRef(null);
   cfgRef.current = cfg;
 
@@ -198,6 +199,12 @@ function App() {
     try {
       const s = await invoke('snapshot');
       if (mine !== seq.current) return;
+      // The clock moves under a pixel a second, so only redraw when something else changed or
+      // a few seconds have passed (the glass bar is costly to repaint).
+      s.now_min = Math.floor(s.now_min * 4) / 4;
+      const key = JSON.stringify(s);
+      if (key === lastKey.current && dirty.current === 0) return;
+      lastKey.current = key;
       setSnap(s);
       if (!dirty.current) setCfgState(s.cfg);
     } catch (e) { console.error(e); }
@@ -490,6 +497,22 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const total = liveList.length;
   const todayMade = days[0] ? liveList.filter((j) => days[0].made[j]).length : 0;
   const S = snap.status;
+  // "Check for new picture": "Checking…" until the background app answers, then its answer
+  // for a few seconds.
+  const SRC_NAMES = { bing: 'Bing', wikipedia: 'Wikipedia', nasa: 'NASA', custom: 'your source' };
+  const srcName = SRC_NAMES[cfg.source] || 'Bing';
+  const sentAt = st.checkSent || 0;
+  const nowS = Date.now() / 1000;
+  const answered = (S.check_at || 0) >= sentAt - 1 && sentAt > 0 && (S.check_at || 0) > 0;
+  // Still waiting: the first few seconds, or while the background app is busy (if it was already
+  // working, that job does the checking and no separate answer comes).
+  const checking = sentAt > 0 && !answered && (nowS - sentAt < 5 || S.busy) && nowS - sentAt < 900;
+  useEffect(() => {
+    if (!answered) return undefined;
+    const t = setTimeout(() => force((n) => n + 1), Math.max(0, (S.check_at + 8.2 - Date.now() / 1000) * 1000));
+    return () => clearTimeout(t);
+  }, [S.check_at, answered]);
+  const checkLabel = checking ? 'Checking…' : (answered && nowS - S.check_at < 8 ? S.check_result : 'Check for new picture');
   let etaText;
   if (S.busy && S.making) {
     const lbl = (PH.find((q) => q.key === S.making) || {}).label || '';
@@ -629,6 +652,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
         <div style="font-size: 12px; color: #e6eaf2; text-shadow: 0 1px 2px rgba(0,0,0,0.6)">${etaText}</div>
         <div style="display: flex; gap: 8px">
           ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer">${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
+          <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: ${checking ? 'default' : 'pointer'}"><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
           ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}
         </div>
       </div>
