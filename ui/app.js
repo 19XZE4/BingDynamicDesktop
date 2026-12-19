@@ -258,6 +258,47 @@ function App() {
 // ---------------------------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------------------------
+// Quick model switcher (edit mode): the installed models, each with its own remake button and,
+// while it's being made, a progress bar. Everything else about models is in Settings.
+function ModelPicker({ snap, cfg, setCfg, glass, setPage }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const f = (e) => { if (box.current && !box.current.contains(e.target)) setOpen(false); };
+    const k = (e) => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); } };
+    document.addEventListener('mousedown', f);
+    window.addEventListener('keydown', k, true);
+    return () => { document.removeEventListener('mousedown', f); window.removeEventListener('keydown', k, true); };
+  }, [open]);
+  const S = snap.status;
+  const nameOf = (k) => (TIER_INFO[k] || {}).name || k;
+  const shown = snap.shown_tier;
+  const installed = snap.tiers.filter((t) => t.installed);
+  const pill = 'display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer';
+  return html`<div ref=${box} style="position: relative">
+    <button class="pill" aria-haspopup="listbox" aria-expanded=${open} onClick=${() => setOpen(!open)} title="Switch the AI model" style="${pill}; ${glass}">
+      <${Icon} d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5" size="13" sw="2" />${nameOf(shown)}
+      <${Icon} d=${open ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} size="12" sw="2.4" />
+    </button>
+    ${open ? html`<div role="listbox" aria-label="AI model" style="position: absolute; z-index: 9; right: 0; bottom: calc(100% + 8px); width: 270px; padding: 4px; border-radius: 10px; background: rgba(16,19,28,0.96); backdrop-filter: blur(18px) saturate(1.2); border: 1px solid rgba(255,255,255,0.22); box-shadow: 0 14px 36px rgba(0,0,0,0.5)">
+      ${installed.map((t) => {
+        const on = t.key === shown;
+        const busy = S.busy && S.making_tier === t.key;
+        return html`<div key=${t.key} role="option" aria-selected=${on} onClick=${() => { setCfg({ model_tier: t.key }); setOpen(false); }} style="display: flex; flex-direction: column; gap: 3px; padding: 3px 6px 3px 8px; border-radius: 6px; cursor: pointer; ${on ? 'background: rgba(255,255,255,0.14)' : ''}">
+          <div style="display: flex; align-items: center; gap: 8px">
+            <span style="width: 14px; display: inline-flex; color: #ffffff">${on ? html`<${Icon} d="M5 12l5 5 9-10" size="13" sw="3" />` : null}</span>
+            <span style="flex: 1; font: 600 12px Inter, sans-serif; color: #ffffff">${nameOf(t.key)} <span style="font-weight: 400; color: #c3cadb">${(TIER_INFO[t.key] || {}).sub || ''}</span></span>
+            <button aria-label=${`Remake today's set with ${nameOf(t.key)}`} title=${`Remake today's set with ${nameOf(t.key)} (other models' pictures stay)`} disabled=${busy} onClick=${(e) => { e.stopPropagation(); invoke('command', { cmd: `regenerate-tier ${t.key}` }); }} style="width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(255,255,255,0.08); color: #ffffff; cursor: ${busy ? 'default' : 'pointer'}; opacity: ${busy ? 0.5 : 1}"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="11" sw="2.4" /></button>
+          </div>
+          ${busy ? html`<div style="margin: 0 0 2px 22px; display: flex; align-items: center; gap: 8px"><div style="flex: 1; height: 4px; border-radius: 3px; background: rgba(255,255,255,0.15); overflow: hidden"><div style="height: 100%; border-radius: 3px; background: linear-gradient(90deg, #7fb2ff, #c4dcff); transition: width 0.4s linear; width: ${Math.round(Math.max(0.03, S.progress || 0) * 100)}%"></div></div><span style="font-size: 11px; color: #c3cadb; white-space: nowrap">${Math.round((S.progress || 0) * 100)}%</span></div>` : null}
+        </div>`;
+      })}
+      <button onClick=${() => { setOpen(false); setPage('settings'); }} style="width: 100%; margin-top: 2px; padding: 5px 8px; border: 0; border-top: 1px solid rgba(255,255,255,0.12); background: transparent; color: #b9c8ff; font: 500 12px Inter, sans-serif; text-align: left; cursor: pointer">All models and downloads in Settings…</button>
+    </div>` : null}
+  </div>`;
+}
+
 function Overview({ snap, cfg, setCfg, setPage }) {
   const [st, setSt] = useState(() => {
     const held = snap.status.held;
@@ -331,7 +372,9 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   });
 
   // ---- AI progress in the bar ----
-  const making = snap.status.making;
+  // Only the model being viewed: another model being remade in the background doesn't show here.
+  const mineBusy = snap.status.busy && (!snap.status.making_tier || snap.status.making_tier === snap.shown_tier);
+  const making = mineBusy ? snap.status.making : '';
   const fillOf = (i) => {
     if (!day) return 0;
     if (dayI > 0 || day.made[i]) return 1;
@@ -514,7 +557,9 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   }, [S.check_at, answered]);
   const checkLabel = checking ? 'Checking…' : (answered && nowS - S.check_at < 8 ? S.check_result : 'Check for new picture');
   let etaText;
-  if (S.busy && S.making) {
+  if (S.busy && S.making && S.making_tier && S.making_tier !== snap.shown_tier) {
+    etaText = `Remaking ${(TIER_INFO[S.making_tier] || {}).name || S.making_tier}'s set in the background · ${Math.round((S.progress || 0) * 100)}%`;
+  } else if (S.busy && S.making) {
     const lbl = (PH.find((q) => q.key === S.making) || {}).label || '';
     etaText = `Making ${lbl} · ${todayMade} of ${total} made${S.eta_minutes != null ? ` · about ${Math.max(1, S.eta_minutes)} min left` : ''}`;
   } else if (S.busy) etaText = S.activity;
@@ -648,13 +693,16 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           <button class="gear" onClick=${() => setPage('settings')} aria-label="Settings" title="Settings" style="position: absolute; top: 60px; left: 0; width: 52px; height: 40px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.3); background: rgba(255,255,255,0.14); backdrop-filter: blur(16px); color: #ffffff; display: flex; align-items: center; justify-content: center; box-shadow: 0 8px 18px rgba(0,0,0,0.35); cursor: pointer; padding: 0"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg></button>
         </div>
       </div>
-      <div style="display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-top: 4px; margin-right: 66px">
+      <div style="position: relative; z-index: 20; display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-top: 4px; margin-right: 66px">
         <div style="font-size: 12px; color: #e6eaf2; text-shadow: 0 1px 2px rgba(0,0,0,0.6)">${etaText}</div>
         <div style="display: flex; gap: 8px">
           ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer">${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
+          ${editing ? html`
+          <${ModelPicker} snap=${snap} cfg=${cfg} setCfg=${setCfg} glass=${glass} setPage=${setPage} />
           <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: ${checking ? 'default' : 'pointer'}"><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
           ${day ? html`<button onClick=${() => invoke('command', { cmd: `regenerate-phase ${p.key} ${day.folder}` })} title=${`Makes a new ${p.label} picture for ${dayI === 0 ? 'today' : 'this day'}, keeping the others`} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />${S.busy && S.making === p.key ? `Remaking ${p.label}…` : `Remake ${p.label}`}</button>` : null}
-          ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}
+          ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}`
+          : null}
         </div>
       </div>
     </div>
@@ -910,7 +958,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
             <span style="display: flex; gap: 8px; align-items: center">Clock <span role="radiogroup" aria-label="Clock" style="display: inline-flex; padding: 3px; border-radius: 10px; background: var(--input); border: 1px solid var(--inputB)"><button role="radio" aria-checked=${!c12} onClick=${() => setCfg({ clock_12h: false })} class="sq" style="padding: 5px 12px; min-height: 30px; border: 0; border-radius: 7px; font: 600 12px Inter, sans-serif; cursor: pointer; ${seg(!c12)}">24-hour</button><button role="radio" aria-checked=${c12} onClick=${() => setCfg({ clock_12h: true })} class="sq" style="padding: 5px 12px; min-height: 30px; border: 0; border-radius: 7px; font: 600 12px Inter, sans-serif; cursor: pointer; ${seg(c12)}">12-hour</button></span></span>
             <label style="display: flex; gap: 8px; align-items: center">Picture fit <select class="sel" onChange=${(e) => setCfg({ fit: e.target.value })} style=${inputS}>${FITS.map(([v, l]) => html`<option value=${v} selected=${v === cfg.fit}>${l}</option>`)}</select></label>
           </div>
-          <label style="display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.lock_screen} onChange=${(e) => setCfg({ lock_screen: e.target.checked })} style="${check}; margin-top: 1px" /><span>Use the same wallpaper on the lock screen<br /><span style="font-size: 12px; color: var(--fg2)">It changes with the time of day too</span></span></label>
+          <label style="display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.lock_screen || cfg.lock_screen_only} disabled=${cfg.lock_screen_only} onChange=${(e) => setCfg({ lock_screen: e.target.checked })} style="${check}; margin-top: 1px" /><span>Use the same wallpaper on the lock screen<br /><span style="font-size: 12px; color: var(--fg2)">It changes with the time of day too</span></span></label>
+          <label style="display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.lock_screen_only} onChange=${(e) => setCfg({ lock_screen_only: e.target.checked })} style="${check}; margin-top: 1px" /><span>Only change the lock screen<br /><span style="font-size: 12px; color: var(--fg2)">Leaves your desktop wallpaper alone, for Wallpaper Engine or a wallpaper you already love</span></span></label>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.run_at_startup} onChange=${(e) => setCfg({ run_at_startup: e.target.checked })} style=${check} />Start with ${osName}</label>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.plugged_in_only} onChange=${(e) => setCfg({ plugged_in_only: e.target.checked })} style=${check} />Only run the AI while plugged in</label>
         </section>

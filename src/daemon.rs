@@ -148,14 +148,16 @@ impl Daemon {
             // A new picture source shouldn't wait for the old picture's set to finish.
             let source_changed = new.source != self.cfg.source || new.custom_source != self.cfg.custom_source;
             let fit_changed = new.fit != self.cfg.fit;
-            let lock_turned_on = new.lock_screen && !self.cfg.lock_screen;
+            let lock_turned_on = (new.lock_screen && !self.cfg.lock_screen) || new.lock_screen_only != self.cfg.lock_screen_only;
+            let desktop_back = self.cfg.lock_screen_only && !new.lock_screen_only;
             winsys::set_run_at_startup(new.run_at_startup);
             self.cfg = new;
-            if fit_changed {
+            if fit_changed || desktop_back {
                 self.last_wallpaper = None;
             }
             if lock_turned_on {
                 self.last_lock_screen = None;
+                self.last_wallpaper = None;
             }
             self.next_wallpaper_check = Instant::now();
             if pause_now || ((model_changed || source_changed) && self.busy()) {
@@ -460,6 +462,7 @@ impl Daemon {
             status::update(&shared, |s| {
                 s.busy = false;
                 s.making.clear();
+                s.making_tier.clear();
                 s.progress = None;
                 s.eta_minutes = None;
                 s.activity = match &r {
@@ -535,6 +538,17 @@ impl Daemon {
         let Some(img) = held.or_else(|| pipeline::image_for_phase(phase, pipeline::shown_tier(&self.cfg))) else { return };
         let stamp = (img.clone(), mtime(&img));
         if self.last_wallpaper.as_ref() == Some(&stamp) {
+            return;
+        }
+        if self.cfg.lock_screen_only {
+            // Leave the desktop alone; only the lock screen follows the day.
+            self.last_wallpaper = Some(stamp);
+            if self.last_lock_screen.as_ref() != Some(&img) {
+                log::info!("Lock screen only -> {} ({label})", img.display());
+                status::update(&self.status, |s| s.wallpaper = img.display().to_string());
+                self.last_lock_screen = Some(img.clone());
+                std::thread::spawn(move || winsys::set_lock_screen(&img));
+            }
             return;
         }
         if winsys::set_wallpaper(&img, &self.cfg.fit) || !cfg!(windows) {

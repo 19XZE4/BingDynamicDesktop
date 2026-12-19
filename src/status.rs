@@ -24,8 +24,9 @@ pub struct Status {
     pub scene: String,
     pub tier_used: String,
     pub last_error: String,
-    /// Key of the time of day being made right now.
+    /// Key of the time of day being made right now, and the model making it.
     pub making: String,
+    pub making_tier: String,
     pub eta_minutes: Option<u32>,
     /// Model install started from Settings: tier key, 0-1 progress, one-line text.
     pub install_tier: String,

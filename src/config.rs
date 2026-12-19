@@ -67,6 +67,9 @@ pub struct Config {
     /// fill | fit | stretch | centre | span
     pub fit: String,
     pub lock_screen: bool,
+    /// Only change the lock screen and leave the desktop wallpaper alone
+    /// (for Wallpaper Engine users or people who keep their own wallpaper).
+    pub lock_screen_only: bool,
     pub run_at_startup: bool,
     pub plugged_in_only: bool,
     /// Wallpaper changes paused (the desktop keeps its current picture).
@@ -108,6 +111,7 @@ impl Default for Config {
             clock_12h: false,
             fit: "fill".into(),
             lock_screen: true,
+            lock_screen_only: false,
             run_at_startup: false,
             plugged_in_only: false,
             paused: false,

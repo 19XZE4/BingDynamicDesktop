@@ -174,6 +174,7 @@ pub fn run_daily(cfg: &Config, shared: &Shared, force_regenerate: bool) -> Resul
         s.busy = false;
         s.progress = None;
         s.making.clear();
+        s.making_tier.clear();
         s.eta_minutes = None;
         match &result {
             Ok(()) => {
@@ -219,6 +220,7 @@ pub fn process_day_as(
     let wanted = tier.map(|t| engine::tier(t).key).unwrap_or_else(|| shown_tier(cfg));
     let mut todo = missing(cfg, folder, wanted);
     todo.retain(|k| only.is_none_or(|o| o == *k));
+    status::update(shared, |s| s.making_tier = wanted.to_string());
     if todo.is_empty() {
         return Ok(());
     }
