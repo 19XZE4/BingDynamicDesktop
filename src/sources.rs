@@ -281,32 +281,45 @@ fn potd_found(file: &str, v: &serde_json::Value) -> Result<Found> {
 }
 
 /// NASA's Astronomy Picture of the Day: the official API, then (if it's down or over its limit)
-/// the APOD page itself.
+/// the APOD feed on NASA's science site (where APOD moved in 2026).
 fn apod() -> Result<Found> {
     match apod_api() {
         Ok(f) => Ok(f),
         Err(e) if format!("{e:#}").contains("not a picture") => Err(e),
         Err(api_err) => {
-            log::info!("NASA's API didn't work ({api_err:#}); reading the APOD page");
-            let html = net::get_text("https://apod.nasa.gov/apod/astropix.html")
+            log::info!("NASA's API didn't work ({api_err:#}); reading the APOD feed");
+            let xml = net::get_text("https://science.nasa.gov/feed/apod-basic/")
                 .map_err(|e| e.context(format!("and the API failed too: {api_err:#}")))?;
-            apod_from_page(&html)
+            apod_from_feed(&xml)
         }
     }
 }
 
-/// Today's picture from the APOD page: the big picture is the first link into `image/`.
-fn apod_from_page(html: &str) -> Result<Found> {
-    let lower = html.to_ascii_lowercase();
-    let at = lower.find("href=\"image/").ok_or_else(|| anyhow!("NASA's picture of the day isn't a picture today (maybe a video)"))?;
-    let start = at + "href=\"".len();
-    let end = start + lower[start..].find('"').ok_or_else(|| anyhow!("couldn't read NASA's page"))?;
-    let path = &html[start..end];
-    let title = lower.find("<b>").and_then(|b| {
-        let rest = &html[b + 3..];
-        rest.find("</b>").map(|e| strip_html(&rest[..e]))
-    }).unwrap_or_default();
-    Ok(Found { date: today(), title, copyright: String::new(), location: format!("https://apod.nasa.gov/apod/{path}") })
+/// The text inside `<tag>...</tag>` (CDATA unwrapped), if it's there.
+fn tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&format!("</{tag}>"))?;
+    let t = xml[start..end].trim();
+    Some(t.strip_prefix("<![CDATA[").and_then(|t| t.strip_suffix("]]>")).unwrap_or(t).trim())
+}
+
+/// Today's picture from the feed: the newest item's full-size picture (`apod:hdurl`).
+/// Days with a video have no picture.
+fn apod_from_feed(xml: &str) -> Result<Found> {
+    let item_start = xml.find("<item>").ok_or_else(|| anyhow!("NASA's feed has no pictures"))?;
+    let item = &xml[item_start..xml[item_start..].find("</item>").map(|e| item_start + e).unwrap_or(xml.len())];
+    let hd = tag_text(item, "apod:hdurl").filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    let lower = hd.unwrap_or("").to_ascii_lowercase();
+    let Some(hd) = hd.filter(|_| [".jpg", ".jpeg", ".png"].iter().any(|e| lower.ends_with(e))) else {
+        bail!("NASA's picture of the day isn't a picture today (maybe a video)");
+    };
+    Ok(Found {
+        date: today(),
+        title: strip_html(tag_text(item, "title").unwrap_or("")),
+        copyright: strip_html(tag_text(item, "apod:copyright").unwrap_or("")),
+        location: hd.replace("&amp;", "&"),
+    })
 }
 
 fn apod_api() -> Result<Found> {
@@ -387,13 +400,18 @@ mod tests {
     }
 
     #[test]
-    fn reads_apod_page() {
-        let html = r#"<html><center><h1> Astronomy Picture of the Day </h1><p><a href="archivepix.html">Discover the cosmos!</a>
-            <p>2026 December 19<br><a href="image/2612/Horsehead_Big.jpg"><IMG SRC="image/2612/Horsehead_1024.jpg"></a></center>
-            <center><b> The Horsehead Nebula </b> <br> <b> Image Credit: </b> Someone</center>"#;
-        let f = apod_from_page(html).unwrap();
-        assert_eq!(f.location, "https://apod.nasa.gov/apod/image/2612/Horsehead_Big.jpg");
-        assert_eq!(f.title, "The Horsehead Nebula");
-        assert!(apod_from_page("<iframe src=\"https://youtube.com/x\"></iframe>").is_err());
+    fn reads_apod_feed() {
+        let xml = r#"<?xml version="1.0"?><rss><channel><title>APOD Basic</title>
+            <item><title>Pinhole Panorama Solargraph</title>
+            <apod:url>https://science.nasa.gov/image-article/apod-2026-december-19-pinhole-panorama-solargraph/</apod:url>
+            <apod:hdurl>https://assets.science.nasa.gov/content/dam/science/cds/apod/apod/2026/december/Fisheye.jpg</apod:hdurl>
+            <apod:copyright><![CDATA[<a href="https://x">Anna Milovanova</a>]]></apod:copyright></item>
+            <item><title>Older</title><apod:hdurl>https://e/old.jpg</apod:hdurl></item></channel></rss>"#;
+        let f = apod_from_feed(xml).unwrap();
+        assert_eq!(f.location, "https://assets.science.nasa.gov/content/dam/science/cds/apod/apod/2026/december/Fisheye.jpg");
+        assert_eq!(f.title, "Pinhole Panorama Solargraph");
+        assert_eq!(f.copyright, "Anna Milovanova");
+        let video = "<rss><item><title>A video</title><apod:url>https://youtube.com/x</apod:url></item></rss>";
+        assert!(apod_from_feed(video).is_err());
     }
 }
