@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::classify::{self, Classification};
 use crate::config::Config;
 use crate::status::{self, Shared};
-use crate::{bing, engine, grade, hardware, phases, solar};
+use crate::{bing, engine, grade, hardware, phases, solar, sources};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DayMeta {
@@ -22,6 +22,11 @@ pub struct DayMeta {
 
 pub fn thumb_name(key: &str) -> String {
     format!("thumb_{}", phases::file_name(key))
+}
+
+/// The quick colour-graded stand-in shown while the AI version is being made.
+pub fn quick_name(key: &str) -> String {
+    format!("quick_{}", phases::file_name(key))
 }
 
 /// Resolve "auto" settings against the hardware.
@@ -65,7 +70,16 @@ fn save_variant(folder: &Path, key: &str, img: &RgbImage) -> Result<()> {
 fn generation_order(cfg: &Config) -> Vec<&'static str> {
     let (now, _) = solar::current(cfg, Utc::now());
     let start = phases::index_of(now).unwrap_or(0);
-    (0..phases::PHASES.len()).map(|i| phases::PHASES[(start + i) % phases::PHASES.len()].key).collect()
+    (0..phases::PHASES.len())
+        .map(|i| (start + i) % phases::PHASES.len())
+        .filter(|&i| !cfg.is_removed(i))
+        .map(|i| phases::PHASES[i].key)
+        .collect()
+}
+
+/// Times of day still to be made for a day folder.
+pub fn missing(cfg: &Config, folder: &Path) -> Vec<&'static str> {
+    generation_order(cfg).into_iter().filter(|k| !folder.join(phases::file_name(k)).exists()).collect()
 }
 
 fn seed_for(folder: &Path) -> u64 {
@@ -81,33 +95,41 @@ pub fn run_daily(cfg: &Config, shared: &Shared, force_regenerate: bool) -> Resul
     engine::CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     status::update(shared, |s| {
         s.busy = true;
-        s.activity = "Checking Bing for today's image".into();
+        s.activity = format!("Checking {} for today's picture", sources::label(&cfg.source));
         s.progress = None;
     });
     let result = (|| -> Result<()> {
-        let (folder, info) = bing::download_today(&cfg.bing_market, cfg.download_uhd)?;
+        let (folder, info) = sources::fetch_today(cfg)?;
         status::update(shared, |s| {
             s.day_folder = folder.display().to_string();
-            s.image_title = if info.title.is_empty() { info.copyright.clone() } else { info.title.clone() };
+            s.image_title = bing::short_title(&info);
         });
         if force_regenerate {
             for p in phases::PHASES.iter() {
-                let _ = std::fs::remove_file(folder.join(phases::file_name(p.key)));
-                let _ = std::fs::remove_file(folder.join(thumb_name(p.key)));
+                for name in [phases::file_name(p.key), thumb_name(p.key), quick_name(p.key)] {
+                    let _ = std::fs::remove_file(folder.join(name));
+                }
             }
             let _ = std::fs::remove_file(folder.join("day.json"));
         }
+        if cfg.auto_delete {
+            bing::cleanup(cfg.keep_days.max(1) as usize);
+        }
         process_day(cfg, &folder, shared)?;
-        bing::cleanup(cfg.keep_days as usize);
         Ok(())
     })();
     status::update(shared, |s| {
         s.busy = false;
         s.progress = None;
+        s.making.clear();
+        s.eta_minutes = None;
         match &result {
             Ok(()) => {
-                s.activity = "Up to date".into();
+                s.activity = "All wallpapers ready for today".into();
                 s.last_error.clear();
+            }
+            Err(e) if format!("{e:#}").contains("cancelled") => {
+                s.activity = "Paused".into();
             }
             Err(e) => {
                 s.activity = "Last update failed".into();
@@ -118,35 +140,38 @@ pub fn run_daily(cfg: &Config, shared: &Shared, force_regenerate: bool) -> Resul
     result
 }
 
-pub fn is_complete(folder: &Path) -> bool {
-    std::fs::read_to_string(folder.join("day.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<DayMeta>(&t).ok())
-        .is_some_and(|m| m.complete)
+fn read_meta(folder: &Path) -> Option<DayMeta> {
+    std::fs::read_to_string(folder.join("day.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
 pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
-    if is_complete(folder) {
+    let todo = missing(cfg, folder);
+    if todo.is_empty() {
         return Ok(());
     }
-    let original = image::open(folder.join("original.jpg")).context("opening the Bing image")?.to_rgb8();
+    let original = image::open(folder.join("original.jpg")).context("opening today's picture")?.to_rgb8();
 
-    // 1. What kind of picture is it?
-    status::update(shared, |s| s.activity = "Getting the image classifier ready".into());
-    let mut dl = |d: u64, t: Option<u64>| {
-        status::update(shared, |s| {
-            s.activity = "Downloading the image classifier".into();
-            s.progress = t.map(|t| d as f32 / t.max(1) as f32);
-        })
+    // 1. What kind of picture is it? (worked out once per day)
+    let class = match read_meta(folder) {
+        Some(m) => m.classification,
+        None => {
+            status::update(shared, |s| s.activity = "Getting the image classifier ready".into());
+            let mut dl = |d: u64, t: Option<u64>| {
+                status::update(shared, |s| {
+                    s.activity = "Downloading the image classifier".into();
+                    s.progress = t.map(|t| d as f32 / t.max(1) as f32);
+                })
+            };
+            if let Err(e) = classify::ensure_model(&mut dl) {
+                log::warn!("Classifier download failed: {e:#}");
+            }
+            status::update(shared, |s| {
+                s.activity = "Looking at today's picture".into();
+                s.progress = None;
+            });
+            classify::classify(&original)
+        }
     };
-    if let Err(e) = classify::ensure_model(&mut dl) {
-        log::warn!("Classifier download failed: {e:#}");
-    }
-    status::update(shared, |s| {
-        s.activity = "Looking at today's image".into();
-        s.progress = None;
-    });
-    let class = classify::classify(&original);
     let scene = class.scene_info();
     log::info!("Classified as {} ({:.2}), already shows {} ({:.2}) via {}",
         class.scene, class.scene_confidence, class.original_phase, class.time_confidence, class.method);
@@ -156,6 +181,17 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
     let hw = hardware::detect();
     let (mut tier_key, backend) = resolve(cfg, &hw);
     log::info!("Hardware: {}; tier {tier_key}, backend {backend}", hw.describe());
+
+    // While the AI works, show quick colour versions of today's picture if the user wants that.
+    if tier_key != "basic" && cfg.interim == "quick" {
+        for key in &todo {
+            let q = folder.join(quick_name(key));
+            if !q.exists() {
+                let img = grade::grade(&original, phases::by_key(key).unwrap());
+                save_jpeg(&img, &q, 88)?;
+            }
+        }
+    }
 
     let mut ai: Option<(PathBuf, engine::ModelPaths)> = None;
     if tier_key != "basic" {
@@ -169,11 +205,15 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
                 s.progress = t.map(|t| d as f32 / t.max(1) as f32);
             })
         };
-        match engine::ensure_engine(backend, &mut prog).and_then(|exe| Ok((exe, engine::ensure_models(tier, &mut prog)?))) {
+        let cancel = &engine::CANCEL;
+        match engine::ensure_engine(backend, &mut prog, cancel)
+            .and_then(|exe| Ok((exe, engine::ensure_models(tier, &mut prog, cancel)?)))
+        {
             Ok(v) => ai = Some(v),
+            Err(e) if format!("{e:#}").contains("cancelled") => return Err(e),
             Err(e) => {
                 log::error!("AI setup failed, using colour grading today: {e:#}");
-                status::update(shared, |s| s.last_error = format!("AI model unavailable, used colour grading instead: {e:#}"));
+                status::update(shared, |s| s.last_error = format!("The AI model couldn't start, so today's set is colour graded instead: {e:#}"));
                 tier_key = "basic";
             }
         }
@@ -194,6 +234,7 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
     let order = generation_order(cfg);
     let seed = seed_for(folder);
     let total = order.len();
+    let mut secs_per_image: Option<f32> = None;
     for (n, key) in order.iter().enumerate() {
         if engine::CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("cancelled");
@@ -202,10 +243,14 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
         if folder.join(phases::file_name(key)).exists() {
             continue;
         }
+        let left = order[n..].iter().filter(|k| !folder.join(phases::file_name(k)).exists()).count();
         status::update(shared, |s| {
             s.activity = format!("Making {} ({} of {})", phase.label, n + 1, total);
+            s.making = key.to_string();
             s.progress = Some(n as f32 / total as f32);
+            s.eta_minutes = secs_per_image.map(|sp| ((sp * left as f32) / 60.0).ceil().max(1.0) as u32);
         });
+        let started = std::time::Instant::now();
         let img = if cfg.keep_original_for_matching_phase && class.original_phase == *key {
             original.clone()
         } else if let Some((exe, models)) = &ai {
@@ -238,6 +283,12 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
             grade::grade(&original, phase)
         };
         save_variant(folder, key, &img)?;
+        let _ = std::fs::remove_file(folder.join(quick_name(key)));
+        let took = started.elapsed().as_secs_f32();
+        secs_per_image = Some(match secs_per_image {
+            Some(prev) => prev * 0.6 + took * 0.4,
+            None => took,
+        });
     }
     let _ = std::fs::remove_file(folder.join("work_input.png"));
     let _ = std::fs::remove_file(folder.join("work_output.png"));
@@ -259,11 +310,25 @@ fn blend(original: &RgbImage, edited: &RgbImage, strength: f32) -> RgbImage {
 }
 
 /// The best image for a time of day: the newest day that has that version, else the newest original.
+/// While today's set is being made, the newest day's quick colour version counts too.
 pub fn image_for_phase(key: &str) -> Option<PathBuf> {
     let days = bing::local_days();
     let name = phases::file_name(key);
+    let quick = quick_name(key);
     days.iter()
-        .map(|d| d.join(&name))
+        .flat_map(|d| [d.join(&name), d.join(&quick)])
         .find(|p| p.exists())
         .or_else(|| days.first().map(|d| d.join("original.jpg")))
+}
+
+/// The picture for a time of day on one particular day (for the overview window), falling back
+/// like the desktop does: quick version, then the original.
+pub fn image_for_day(day: &Path, key: &str) -> PathBuf {
+    for name in [phases::file_name(key), quick_name(key)] {
+        let p = day.join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    day.join("original.jpg")
 }

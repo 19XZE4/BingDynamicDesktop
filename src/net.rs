@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -37,7 +38,18 @@ pub fn download(
     url: &str,
     dest: &Path,
     sha256: Option<&str>,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    download_cancellable(url, dest, sha256, progress, None)
+}
+
+/// Like `download`, but stops (keeping the partial file for later) when `cancel` is set.
+pub fn download_cancellable(
+    url: &str,
+    dest: &Path,
+    sha256: Option<&str>,
     mut progress: impl FnMut(u64, Option<u64>),
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -74,13 +86,16 @@ pub fn download(
     let mut done = have;
     let mut last_report = 0u64;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            bail!("cancelled");
+        }
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
         file.write_all(&buf[..n])?;
         done += n as u64;
-        if done - last_report > 8 << 20 {
+        if done - last_report > 2 << 20 {
             progress(done, total);
             last_report = done;
         }

@@ -7,7 +7,7 @@
 //! Usage:
 //!   bing-dynamic-desktop               start in the tray (or open settings if already running)
 //!   bing-dynamic-desktop --background  start in the tray; do nothing if already running
-//!   bing-dynamic-desktop --settings    open the settings window
+//!   bing-dynamic-desktop --settings    open the window (overview and settings)
 //!   bing-dynamic-desktop --once        run today's download + generation, then exit
 //!   bing-dynamic-desktop --schedule    print today's schedule, then exit
 
@@ -23,11 +23,12 @@ mod net;
 mod paths;
 mod phases;
 mod pipeline;
-mod settings;
 mod solar;
+mod sources;
 mod status;
 #[cfg(windows)]
 mod tray;
+mod ui;
 mod winsys;
 
 use simplelog::{ConfigBuilder, LevelFilter, WriteLogger};
@@ -51,8 +52,12 @@ fn main() {
 
     if has("--settings") {
         init_logging("settings.log");
-        if let Err(e) = settings::run() {
-            log::error!("Settings window failed: {e}");
+        if !winsys::acquire_window_instance() {
+            winsys::focus_existing_window();
+            return;
+        }
+        if let Err(e) = ui::run() {
+            log::error!("Window failed: {e}");
         }
         return;
     }

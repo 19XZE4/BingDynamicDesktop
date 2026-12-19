@@ -1,6 +1,6 @@
 [package]
 name = "bing-dynamic-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Daily Bing wallpaper, re-lit by a local AI model for every time of day, switched by the sun."
 license = "MIT"
@@ -38,6 +38,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_Power",
     "Win32_Security",
+    "Win32_System_Com",
 ] }
 
 [profile.release]

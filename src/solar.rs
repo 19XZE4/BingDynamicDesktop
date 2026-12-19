@@ -206,25 +206,169 @@ pub fn manual_events(sunrise: &str, sunset: &str, around: DateTime<Utc>, days: i
 }
 
 pub fn events_for(cfg: &Config, around: DateTime<Utc>, days: i64) -> Vec<Event> {
-    match (cfg.location_mode.as_str(), cfg.latitude, cfg.longitude) {
-        ("zip", Some(lat), Some(lon)) => solar_events(lat, lon, around, days),
-        _ => manual_events(&cfg.manual_sunrise, &cfg.manual_sunset, around, days),
+    match (cfg.latitude, cfg.longitude) {
+        (Some(lat), Some(lon)) => solar_events(lat, lon, around, days),
+        // No location yet: a typical mid-latitude day until the user enters a ZIP code.
+        _ => manual_events("07:00", "17:30", around, days),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The timeline: one local day as 11 boundaries, in minutes after local midnight.
+//   b[0] = morning twilight starts (midnight ends) ... b[9] = night starts,
+//   b[10] = midnight starts (it wraps round: 00:00..b[0] and b[10]..24:00).
+// ---------------------------------------------------------------------------------------------
+
+pub type Bounds = [u32; 11];
+
+fn local_minute(t: DateTime<Local>) -> u32 {
+    use chrono::Timelike;
+    t.hour() * 60 + t.minute()
+}
+
+/// Where the sun puts each time of day today (local calendar day of `now`).
+pub fn sun_bounds(cfg: &Config, now: DateTime<Utc>) -> Bounds {
+    let evs = today(cfg, now);
+    let mut found: [Option<u32>; 11] = [None; 11];
+    for ev in &evs {
+        let Some(i) = phases::index_of(ev.phase) else { continue };
+        let m = local_minute(ev.when.with_timezone(&Local));
+        if i == 0 {
+            // midnight: the start late in the evening (an early-morning one means it began
+            // before 00:00 or straddles it; treat as starting at 24:00).
+            if m >= 12 * 60 {
+                found[10] = Some(m);
+            }
+        } else if found[i - 1].is_none() {
+            found[i - 1] = Some(m);
+        }
+    }
+    let mut b = [0u32; 11];
+    b[10] = found[10].unwrap_or(1440);
+    for k in (0..10).rev() {
+        b[k] = found[k].unwrap_or(b[k + 1]);
+    }
+    for k in 1..11 {
+        b[k] = b[k].max(b[k - 1]);
+    }
+    b
+}
+
+/// Close up time of day `j` (it keeps no width; midnight goes to the very ends).
+pub fn collapse(b: &mut Bounds, j: usize) {
+    if j == 0 {
+        b[0] = 0;
+        b[10] = 1440;
+    } else {
+        let mid = (b[j - 1] + b[j]) / 2;
+        b[j - 1] = mid;
+        b[j] = mid;
+    }
+}
+
+/// The timeline in use today: hand-set times or the sun's, with removed times closed up.
+pub fn bounds(cfg: &Config, now: DateTime<Utc>) -> Bounds {
+    let mut b = match <[u32; 11]>::try_from(cfg.custom_times.as_slice()) {
+        Ok(c) => c,
+        Err(_) => sun_bounds(cfg, now),
+    };
+    for k in 1..11 {
+        b[k] = b[k].clamp(b[k - 1], 1440);
+    }
+    for &j in &cfg.removed {
+        if j < 11 {
+            collapse(&mut b, j);
+        }
+    }
+    b
+}
+
+/// The sun's timeline with the user's removals applied ("Match the sun again").
+pub fn sun_bounds_with_removed(cfg: &Config, now: DateTime<Utc>) -> Bounds {
+    let mut b = sun_bounds(cfg, now);
+    for &j in &cfg.removed {
+        if j < 11 {
+            collapse(&mut b, j);
+        }
+    }
+    b
+}
+
+/// Start and end minute of time of day `j` (for midnight, the evening part when it is the
+/// bigger one).
+pub fn span(b: &Bounds, j: usize) -> (u32, u32) {
+    match j {
+        0 => (0, b[0]),
+        10 => (b[9], b[10]),
+        _ => (b[j - 1], b[j]),
+    }
+}
+
+pub fn width_of(b: &Bounds, j: usize) -> u32 {
+    if j == 0 {
+        b[0] + (1440 - b[10])
+    } else {
+        b[j] - b[j - 1]
+    }
+}
+
+pub fn center_of(b: &Bounds, j: usize) -> f32 {
+    if j == 0 {
+        if b[0] >= 1440 - b[10] {
+            b[0] as f32 / 2.0
+        } else {
+            (b[10] + 1440) as f32 / 2.0
+        }
+    } else {
+        (b[j - 1] + b[j]) as f32 / 2.0
+    }
+}
+
+/// Which time of day is showing at a minute of the day.
+pub fn phase_at(b: &Bounds, minute: f32) -> usize {
+    let t = minute.rem_euclid(1440.0);
+    if t >= b[10] as f32 || t < b[0] as f32 {
+        return 0;
+    }
+    for j in 1..11 {
+        let (s, e) = span(b, j);
+        if t >= s as f32 && t < e as f32 {
+            return j;
+        }
+    }
+    0
+}
+
+fn local_at(date: chrono::NaiveDate, minute: u32) -> Option<DateTime<Utc>> {
+    let base = date.and_hms_opt(0, 0, 0)?;
+    let dt = base + Duration::minutes(minute as i64);
+    Local.from_local_datetime(&dt).earliest().map(|d| d.with_timezone(&Utc))
 }
 
 /// (phase now, time of the next change).
 pub fn current(cfg: &Config, now: DateTime<Utc>) -> (&'static str, Option<DateTime<Utc>>) {
-    let mut phase = "noon";
+    let local = now.with_timezone(&Local);
+    let m = local_minute(local);
+    let b = bounds(cfg, now);
+    let idx = phase_at(&b, m as f32 + 0.5);
     let mut next = None;
-    for ev in events_for(cfg, now, 1) {
-        if ev.when <= now {
-            phase = ev.phase;
-        } else {
-            next = Some(ev.when);
-            break;
+    'outer: for offset in 0..2i64 {
+        let date = (local + Duration::days(offset)).date_naive();
+        let day_b = if offset == 0 { b } else { bounds(cfg, now + Duration::days(1)) };
+        let mut cands: Vec<u32> = day_b.to_vec();
+        cands.push(1440);
+        cands.sort_unstable();
+        for c in cands {
+            if (offset == 0 && c <= m) || c >= 1440 {
+                continue;
+            }
+            if phase_at(&day_b, c as f32 + 0.5) != idx {
+                next = local_at(date, c);
+                break 'outer;
+            }
         }
     }
-    (phase, next)
+    (PHASES[idx].key, next)
 }
 
 /// Phase starts during today's local calendar day, led by the phase running at 00:00.
@@ -292,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_mode_lays_out_all_phases() {
+    fn default_day_lays_out_all_phases() {
         let evs = manual_events("07:00", "17:30", Utc::now(), 1);
         for p in PHASES.iter() {
             assert!(evs.iter().any(|e| e.phase == p.key), "missing {}", p.key);
@@ -303,9 +447,38 @@ mod tests {
     #[test]
     fn current_reports_next_change_in_future() {
         let cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
-        let now = at("2026-12-18T17:00:00Z"); // noon EST
-        let (phase, next) = current(&cfg, now);
-        assert_eq!(phase, "noon");
+        let now = at("2026-12-18T17:00:00Z");
+        let (_, next) = current(&cfg, now);
         assert!(next.unwrap() > now);
+    }
+
+    #[test]
+    fn bounds_are_ordered_and_removal_skips_a_phase() {
+        let mut cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
+        let now = at("2026-12-18T17:00:00Z");
+        let b = bounds(&cfg, now);
+        assert!(b.windows(2).all(|w| w[0] <= w[1]), "{b:?}");
+        let noon = phases::index_of("noon").unwrap();
+        cfg.removed = vec![noon];
+        let b = bounds(&cfg, now);
+        assert_eq!(width_of(&b, noon), 0);
+        for m in (0..1440).step_by(5) {
+            assert_ne!(phase_at(&b, m as f32), noon);
+        }
+        cfg.removed = vec![0];
+        let b = bounds(&cfg, now);
+        assert_eq!((b[0], b[10]), (0, 1440));
+        assert_ne!(phase_at(&b, 0.0), 0);
+    }
+
+    #[test]
+    fn custom_times_are_used() {
+        let mut cfg = Config::default();
+        cfg.custom_times = vec![360, 420, 480, 600, 660, 720, 840, 960, 1020, 1080, 1380];
+        let b = bounds(&cfg, Utc::now());
+        assert_eq!(phase_at(&b, 365.0), 1);
+        assert_eq!(phase_at(&b, 1390.0), 0);
+        assert_eq!(phase_at(&b, 100.0), 0);
+        assert_eq!(phase_at(&b, 1100.0), 10);
     }
 }

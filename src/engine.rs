@@ -51,7 +51,9 @@ pub struct ModelFile {
 pub struct Tier {
     pub key: &'static str,
     pub label: &'static str,
+    #[allow(dead_code)]
     pub description: &'static str,
+    #[allow(dead_code)]
     pub min_vram_gb: f32,
     pub kontext: Option<ModelFile>,
     pub t5: Option<ModelFile>,
@@ -108,6 +110,48 @@ const VAE: ModelFile = ModelFile {
     name: "flux-ae.safetensors",
 };
 
+/// Approximate download size of a tier (engine + all model files), in GB.
+pub fn download_gb(t: &Tier) -> f32 {
+    match t.key {
+        "light" => 9.0,
+        "balanced" => 12.0,
+        "quality" => 19.0,
+        _ => 0.0,
+    }
+}
+
+fn model_dir() -> PathBuf {
+    paths::models_dir().join("flux-kontext")
+}
+
+/// True when every model file the tier needs is on disk.
+pub fn tier_installed(t: &Tier) -> bool {
+    let (Some(k), Some(t5)) = (&t.kontext, &t.t5) else { return true };
+    let d = model_dir();
+    [k.name, t5.name, CLIP_L.name, VAE.name].iter().all(|n| d.join(n).exists())
+}
+
+/// Delete the tier's own model files (shared files stay while another tier uses them).
+pub fn uninstall(t: &Tier) {
+    let (Some(k), Some(t5)) = (&t.kontext, &t.t5) else { return };
+    let d = model_dir();
+    for name in [k.name, t5.name] {
+        let p = d.join(name);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("gguf.part"));
+    }
+    let others = TIERS.iter().any(|o| o.key != t.key && o.kontext.is_some() && tier_installed(o));
+    if !others {
+        for name in [CLIP_L.name, VAE.name] {
+            let _ = std::fs::remove_file(d.join(name));
+        }
+    }
+    log::info!("Removed model files for {}", t.key);
+}
+
+/// Set to stop a model download started from Settings.
+pub static INSTALL_CANCEL: AtomicBool = AtomicBool::new(false);
+
 pub fn tier(key: &str) -> &'static Tier {
     TIERS.iter().find(|t| t.key == key).unwrap_or(&TIERS[0])
 }
@@ -145,7 +189,7 @@ fn find_exe(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Make sure the stable-diffusion.cpp build for `backend` is downloaded; returns sd-cli's path.
-pub fn ensure_engine(backend: &str, progress: Progress) -> Result<PathBuf> {
+pub fn ensure_engine(backend: &str, progress: Progress, cancel: &AtomicBool) -> Result<PathBuf> {
     let build = BUILDS.iter().find(|b| b.backend == backend).ok_or_else(|| anyhow!("unknown backend {backend}"))?;
     let dir = paths::engine_dir().join(backend);
     if let Some(exe) = find_exe(&dir) {
@@ -160,7 +204,7 @@ pub fn ensure_engine(backend: &str, progress: Progress) -> Result<PathBuf> {
     for (asset, sha) in build.files {
         let zip_path = paths::engine_dir().join(asset);
         let url = format!("{SD_RELEASE}/{asset}");
-        net::download(&url, &zip_path, Some(sha), |d, t| progress("Downloading AI engine", d, t))?;
+        net::download_cancellable(&url, &zip_path, Some(sha), |d, t| progress("Downloading AI engine", d, t), Some(cancel))?;
         // Later archives (the CUDA runtime DLLs) go next to sd-cli.exe so Windows finds them.
         let target = find_exe(&dir).and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| dir.clone());
         extract_zip(&zip_path, &target)?;
@@ -198,16 +242,16 @@ pub struct ModelPaths {
 }
 
 /// Download the tier's model files if needed.
-pub fn ensure_models(tier: &Tier, progress: Progress) -> Result<ModelPaths> {
+pub fn ensure_models(tier: &Tier, progress: Progress, cancel: &AtomicBool) -> Result<ModelPaths> {
     let (Some(k), Some(t5)) = (&tier.kontext, &tier.t5) else {
         bail!("tier {} has no AI model", tier.key)
     };
-    let dir = paths::models_dir().join("flux-kontext");
+    let dir = model_dir();
     let mut get = |m: &ModelFile, what: &str| -> Result<PathBuf> {
         let p = dir.join(m.name);
         if !p.exists() {
             log::info!("Downloading {}", m.url);
-            net::download(m.url, &p, None, |d, t| progress(what, d, t))
+            net::download_cancellable(m.url, &p, None, |d, t| progress(what, d, t), Some(cancel))
                 .with_context(|| format!("downloading {}", m.name))?;
         }
         Ok(p)

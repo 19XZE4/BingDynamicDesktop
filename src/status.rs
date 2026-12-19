@@ -24,6 +24,18 @@ pub struct Status {
     pub scene: String,
     pub tier_used: String,
     pub last_error: String,
+    /// Key of the time of day being made right now.
+    pub making: String,
+    pub eta_minutes: Option<u32>,
+    /// Model install started from Settings: tier key, 0-1 progress, one-line text.
+    pub install_tier: String,
+    pub install_progress: f32,
+    pub install_text: String,
+    pub install_error: String,
+    /// The wallpaper the user picked in the overview (empty when following the sun).
+    pub held: String,
+    /// Waiting for the charger (only when "Only run the AI while plugged in" is on).
+    pub waiting_for_power: bool,
 }
 
 pub type Shared = Arc<Mutex<Status>>;
