@@ -653,6 +653,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
         <div style="display: flex; gap: 8px">
           ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer">${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
           <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: ${checking ? 'default' : 'pointer'}"><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
+          ${day ? html`<button onClick=${() => invoke('command', { cmd: `regenerate-phase ${p.key} ${day.folder}` })} title=${`Makes a new ${p.label} picture for ${dayI === 0 ? 'today' : 'this day'}, keeping the others`} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />${S.busy && S.making === p.key ? `Remaking ${p.label}…` : `Remake ${p.label}`}</button>` : null}
           ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}
         </div>
       </div>
@@ -734,6 +735,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
       install: (e) => { e.stopPropagation(); invoke('command', { cmd: `install ${t.key}` }); },
       cancel: (e) => { e.stopPropagation(); invoke('command', { cmd: 'cancel-install' }); },
       remove: (e) => { e.stopPropagation(); invoke('command', { cmd: `uninstall ${t.key}` }); setTimeout(poll, 400); },
+      canRemake: t.installed && !downloading,
+      remake: (e) => { e.stopPropagation(); invoke('command', { cmd: `regenerate-tier ${t.key}` }); },
     };
   });
   const basic = inUse === 'basic';
@@ -865,7 +868,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
                 <span style="font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--input); border: 1px solid var(--line); white-space: nowrap">${m.vramText}</span>
                 <div style="width: 96px; font-size: 12px; color: var(--fg2)">${m.qText}</div>
               </button>
-              <div style="width: 84px; display: flex; justify-content: flex-end">
+              <div style="min-width: 84px; display: flex; gap: 6px; justify-content: flex-end">
+                ${m.canRemake ? html`<button onClick=${m.remake} aria-label=${`Remake today's set with ${m.name}`} title=${`Remake today's set with ${m.name} (other models' pictures stay)`} style="${smallBtn}; display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 0"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="14" sw="2.4" /></button>` : null}
                 ${m.canRemove ? html`<button onClick=${m.remove} style=${smallBtn}>Uninstall</button>` : null}
                 ${m.downloading ? html`<button onClick=${m.cancel} style=${smallBtn}>Cancel</button>` : null}
                 ${m.canInstall ? html`<button onClick=${m.install} style=${smallBtn}>Install</button>` : null}

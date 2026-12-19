@@ -18,7 +18,7 @@ use crate::bing;
 use crate::config::Config;
 use crate::daemon::send_command;
 use crate::hardware::{self, Hardware};
-use crate::phases::{self, PHASES};
+use crate::phases::PHASES;
 use crate::status::{self, Status};
 use crate::{engine, geocode, paths, pipeline, solar, sources, update, winsys};
 
@@ -59,6 +59,8 @@ struct Day {
     made: Vec<bool>,
     /// Per time of day: the picture's file time, so the page reloads a remade picture.
     versions: Vec<u64>,
+    /// The models that have made pictures for this day.
+    sets: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +88,8 @@ struct Snapshot {
     sun: [u32; 11],
     sun_raw: [u32; 11],
     days: Vec<Day>,
+    /// The model whose pictures are shown.
+    shown_tier: &'static str,
     images_dir: String,
     tiers: Vec<TierRow>,
     hw: Option<HwInfo>,
@@ -93,9 +97,9 @@ struct Snapshot {
     update: UpdateState,
 }
 
-fn day_entry(folder: &Path) -> Day {
+fn day_entry(folder: &Path, tier: &str) -> Day {
     let info = bing::read_info(folder);
-    let images: Vec<PathBuf> = PHASES.iter().map(|p| pipeline::image_for_day(folder, p.key)).collect();
+    let images: Vec<PathBuf> = PHASES.iter().map(|p| pipeline::image_for_day(folder, p.key, tier)).collect();
     Day {
         folder: folder.display().to_string(),
         date: info.as_ref().map(|i| i.date.clone()).unwrap_or_else(|| {
@@ -115,7 +119,11 @@ fn day_entry(folder: &Path) -> Day {
                     .unwrap_or(0)
             })
             .collect(),
-        made: PHASES.iter().map(|p| folder.join(phases::file_name(p.key)).exists()).collect(),
+        made: PHASES.iter().map(|p| pipeline::set_file(folder, tier, p.key).exists()).collect(),
+        sets: pipeline::sets_of(folder)
+            .into_iter()
+            .filter(|t| PHASES.iter().any(|p| pipeline::set_file(folder, t, p.key).exists()))
+            .collect(),
     }
 }
 
@@ -132,7 +140,8 @@ fn snapshot() -> Snapshot {
         bounds: solar::bounds(&cfg, now),
         sun: solar::sun_bounds_with_removed(&cfg, now),
         sun_raw: solar::sun_bounds(&cfg, now),
-        days: bing::local_days().iter().map(|d| day_entry(d)).collect(),
+        days: bing::local_days().iter().map(|d| day_entry(d, pipeline::shown_tier(&cfg))).collect(),
+        shown_tier: pipeline::shown_tier(&cfg),
         images_dir: paths::images_dir().display().to_string(),
         tiers: engine::TIERS
             .iter()
@@ -351,6 +360,9 @@ pub fn run() -> anyhow::Result<()> {
     std::thread::spawn(|| {
         let _ = HW.set(hardware::detect());
     });
+    for day in bing::local_days() {
+        pipeline::migrate_day(&day);
+    }
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("img", |_ctx, request, responder| {
             let uri = request.uri().clone();

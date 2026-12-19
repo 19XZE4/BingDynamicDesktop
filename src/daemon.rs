@@ -51,6 +51,9 @@ impl Daemon {
     pub fn new() -> Self {
         let cfg = Config::load();
         winsys::set_run_at_startup(cfg.run_at_startup);
+        for day in crate::bing::local_days() {
+            pipeline::migrate_day(&day);
+        }
         let status = status::new_shared();
         status::update(&status, |s| s.version = env!("CARGO_PKG_VERSION").into());
         Self {
@@ -195,6 +198,26 @@ impl Daemon {
                     self.start_update(true)
                 }
                 "refresh" => self.start_update(false),
+                // Remake today's set with one model only (Settings, the model's remake button).
+                "regenerate-tier" => {
+                    let tier = engine::tier(arg).key;
+                    if let Some(day) = bing::local_days().into_iter().next() {
+                        let _ = std::fs::remove_dir_all(pipeline::set_dir(&day, tier));
+                        self.start_remake(day, Some(tier), None, format!("Remaking today's set with {}", engine::tier(tier).label));
+                    }
+                }
+                // Remake one time of day of one day, with the shown model ("<key> <day folder>").
+                "regenerate-phase" => {
+                    let (key, folder) = arg.split_once(' ').unwrap_or((arg, ""));
+                    let day = bing::local_days().into_iter().find(|d| d.display().to_string() == folder.trim());
+                    if let (Some(phase), Some(day)) = (phases::by_key(key), day) {
+                        let tier = pipeline::shown_tier(&self.cfg);
+                        for name in [phases::file_name(phase.key), pipeline::thumb_name(phase.key)] {
+                            let _ = std::fs::remove_file(pipeline::set_dir(&day, tier).join(name));
+                        }
+                        self.start_remake(day, None, Some(phase.key), format!("Remaking {}", phase.label));
+                    }
+                }
                 "check" => self.check_now(),
                 "hold" => {
                     let p = PathBuf::from(arg);
@@ -414,6 +437,45 @@ impl Daemon {
         }));
     }
 
+    /// Remake part of a day's set in the background, stopping whatever is being made first (that
+    /// job starts again afterwards).
+    fn start_remake(&mut self, day: PathBuf, tier: Option<&'static str>, only: Option<&'static str>, what: String) {
+        if self.busy() {
+            engine::kill_running();
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+            self.restart_after_stop = true;
+        }
+        let cfg = Config { ai_paused: false, ..self.cfg.clone() };
+        let shared = self.status.clone();
+        log::info!("{what}");
+        self.worker = Some(std::thread::spawn(move || {
+            engine::CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+            status::update(&shared, |s| {
+                s.busy = true;
+                s.activity = what;
+            });
+            let r = pipeline::process_day_as(&cfg, &day, &shared, tier, Some(pipeline::fresh_seed()), only);
+            status::update(&shared, |s| {
+                s.busy = false;
+                s.making.clear();
+                s.progress = None;
+                s.eta_minutes = None;
+                s.activity = match &r {
+                    Ok(()) => "All wallpapers ready for today".into(),
+                    Err(e) if format!("{e:#}").contains("cancelled") => "Stopped".into(),
+                    Err(e) => {
+                        s.last_error = format!("{e:#}");
+                        "Couldn't remake it".into()
+                    }
+                };
+            });
+            r.is_ok()
+        }));
+        self.next_wallpaper_check = Instant::now() + Duration::from_secs(3);
+    }
+
     /// "Check for new picture": look for today's picture now. With the AI running that's the
     /// normal daily job; while it's paused (or waiting for the charger) only the download runs.
     fn check_now(&mut self) {
@@ -470,7 +532,7 @@ impl Daemon {
         if self.cfg.paused && held.is_none() {
             return;
         }
-        let Some(img) = held.or_else(|| pipeline::image_for_phase(phase)) else { return };
+        let Some(img) = held.or_else(|| pipeline::image_for_phase(phase, pipeline::shown_tier(&self.cfg))) else { return };
         let stamp = (img.clone(), mtime(&img));
         if self.last_wallpaper.as_ref() == Some(&stamp) {
             return;

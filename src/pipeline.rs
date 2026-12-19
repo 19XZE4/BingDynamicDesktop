@@ -29,6 +29,59 @@ pub fn quick_name(key: &str) -> String {
     format!("quick_{}", phases::file_name(key))
 }
 
+/// Each model keeps its own set of a day's pictures in `<day>/sets/<model>/`, so switching
+/// models (or remaking one model's set) never throws away another model's pictures.
+pub fn set_dir(folder: &Path, tier: &str) -> PathBuf {
+    folder.join("sets").join(tier)
+}
+
+/// A time of day's picture in one model's set.
+pub fn set_file(folder: &Path, tier: &str, key: &str) -> PathBuf {
+    set_dir(folder, tier).join(phases::file_name(key))
+}
+
+/// The models that have a set (complete or not) for this day.
+pub fn sets_of(folder: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(folder.join("sets"))
+        .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Days made before v0.3.3 kept one set loose in the day folder: move it into the set of the
+/// model that made it (from day.json). Safe to call any number of times.
+pub fn migrate_day(folder: &Path) {
+    let loose: Vec<&'static str> = phases::PHASES.iter().map(|p| p.key).filter(|k| folder.join(phases::file_name(k)).exists()).collect();
+    if loose.is_empty() {
+        return;
+    }
+    let tier = read_meta(folder).map(|m| m.tier).filter(|t| engine::TIERS.iter().any(|x| x.key == t)).unwrap_or_else(|| "basic".into());
+    let dir = set_dir(folder, &tier);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for key in loose {
+        for name in [phases::file_name(key), thumb_name(key)] {
+            let (from, to) = (folder.join(&name), dir.join(&name));
+            if from.exists() && !to.exists() {
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+    }
+}
+
+/// The model whose pictures are shown: the one chosen in Settings ("auto" means the one this
+/// computer's hardware suits).
+pub fn shown_tier(cfg: &Config) -> &'static str {
+    if cfg.model_tier == "auto" {
+        static HW: std::sync::OnceLock<hardware::Hardware> = std::sync::OnceLock::new();
+        hardware::recommend_tier(HW.get_or_init(hardware::detect))
+    } else {
+        engine::tier(&cfg.model_tier).key
+    }
+}
+
 /// Resolve "auto" settings against the hardware.
 pub fn resolve(cfg: &Config, hw: &hardware::Hardware) -> (&'static str, &'static str) {
     let tier = if cfg.model_tier == "auto" {
@@ -56,13 +109,14 @@ pub fn save_jpeg(img: &RgbImage, path: &Path, quality: u8) -> Result<()> {
     Ok(())
 }
 
-fn save_variant(folder: &Path, key: &str, img: &RgbImage) -> Result<()> {
-    save_jpeg(img, &folder.join(phases::file_name(key)), 92)?;
+fn save_variant(dir: &Path, key: &str, img: &RgbImage) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    save_jpeg(img, &dir.join(phases::file_name(key)), 92)?;
     let (w, h) = img.dimensions();
     let tw = 320u32;
     let th = (h as f32 * tw as f32 / w as f32).round().max(1.0) as u32;
     let thumb = image::imageops::resize(img, tw, th, FilterType::Triangle);
-    save_jpeg(&thumb, &folder.join(thumb_name(key)), 85)
+    save_jpeg(&thumb, &dir.join(thumb_name(key)), 85)
 }
 
 /// The phases in the order to make them: the one showing now first, then the upcoming ones,
@@ -77,9 +131,9 @@ fn generation_order(cfg: &Config) -> Vec<&'static str> {
         .collect()
 }
 
-/// Times of day still to be made for a day folder.
-pub fn missing(cfg: &Config, folder: &Path) -> Vec<&'static str> {
-    generation_order(cfg).into_iter().filter(|k| !folder.join(phases::file_name(k)).exists()).collect()
+/// Times of day still to be made for a day folder by one model.
+pub fn missing(cfg: &Config, folder: &Path, tier: &str) -> Vec<&'static str> {
+    generation_order(cfg).into_iter().filter(|k| !set_file(folder, tier, k).exists()).collect()
 }
 
 fn seed_for(folder: &Path) -> u64 {
@@ -104,13 +158,11 @@ pub fn run_daily(cfg: &Config, shared: &Shared, force_regenerate: bool) -> Resul
             s.day_folder = folder.display().to_string();
             s.image_title = bing::short_title(&info);
         });
+        migrate_day(&folder);
         if force_regenerate {
-            for p in phases::PHASES.iter() {
-                for name in [phases::file_name(p.key), thumb_name(p.key), quick_name(p.key)] {
-                    let _ = std::fs::remove_file(folder.join(name));
-                }
-            }
-            let _ = std::fs::remove_file(folder.join("day.json"));
+            // "Remake today's set": only the shown model's set; other models' sets stay.
+            let _ = std::fs::remove_dir_all(set_dir(&folder, shown_tier(cfg)));
+            return process_day_as(cfg, &folder, shared, None, Some(fresh_seed()), None);
         }
         if cfg.auto_delete {
             bing::cleanup(cfg.keep_days.max(1) as usize);
@@ -144,8 +196,29 @@ fn read_meta(folder: &Path) -> Option<DayMeta> {
     std::fs::read_to_string(folder.join("day.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
+/// A seed that differs each time, so a remake gives a new picture rather than the same one.
+pub fn fresh_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)
+}
+
 pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
-    let todo = missing(cfg, folder);
+    process_day_as(cfg, folder, shared, None, None, None)
+}
+
+/// Make the missing pictures of a day with `tier` (None: the model chosen in Settings).
+/// `reseed` varies the AI's seed (for remakes); `only` limits it to one time of day.
+pub fn process_day_as(
+    cfg: &Config,
+    folder: &Path,
+    shared: &Shared,
+    tier: Option<&str>,
+    reseed: Option<u64>,
+    only: Option<&str>,
+) -> Result<()> {
+    migrate_day(folder);
+    let wanted = tier.map(|t| engine::tier(t).key).unwrap_or_else(|| shown_tier(cfg));
+    let mut todo = missing(cfg, folder, wanted);
+    todo.retain(|k| only.is_none_or(|o| o == *k));
     if todo.is_empty() {
         return Ok(());
     }
@@ -179,7 +252,8 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
 
     // 2. Which model?
     let hw = hardware::detect();
-    let (mut tier_key, backend) = resolve(cfg, &hw);
+    let (_, backend) = resolve(cfg, &hw);
+    let mut tier_key = wanted;
     log::info!("Hardware: {}; tier {tier_key}, backend {backend}", hw.describe());
 
     // While the AI works, show quick colour versions of today's picture if the user wants that.
@@ -231,8 +305,12 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
     }
 
     // 3. Make each time of day.
-    let order = generation_order(cfg);
-    let seed = seed_for(folder);
+    let mut order = generation_order(cfg);
+    order.retain(|k| only.is_none_or(|o| o == *k));
+    let seed = (seed_for(folder) ^ reseed.unwrap_or(0)) % 1_000_000_007;
+    // Pictures go in the wanted model's set, even if the AI couldn't start and they're colour
+    // graded instead (it says so in the status), so they don't get remade every few minutes.
+    let dir = set_dir(folder, wanted);
     let total = order.len();
     let mut secs_per_image: Option<f32> = None;
     for (n, key) in order.iter().enumerate() {
@@ -240,10 +318,10 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
             anyhow::bail!("cancelled");
         }
         let phase = phases::by_key(key).unwrap();
-        if folder.join(phases::file_name(key)).exists() {
+        if dir.join(phases::file_name(key)).exists() {
             continue;
         }
-        let left = order[n..].iter().filter(|k| !folder.join(phases::file_name(k)).exists()).count();
+        let left = order[n..].iter().filter(|k| !dir.join(phases::file_name(k)).exists()).count();
         status::update(shared, |s| {
             s.activity = format!("Making {} ({} of {})", phase.label, n + 1, total);
             s.making = key.to_string();
@@ -282,7 +360,7 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
         } else {
             grade::grade(&original, phase)
         };
-        save_variant(folder, key, &img)?;
+        save_variant(&dir, key, &img)?;
         let _ = std::fs::remove_file(folder.join(quick_name(key)));
         let took = started.elapsed().as_secs_f32();
         secs_per_image = Some(match secs_per_image {
@@ -292,7 +370,7 @@ pub fn process_day(cfg: &Config, folder: &Path, shared: &Shared) -> Result<()> {
     }
     let _ = std::fs::remove_file(folder.join("work_input.png"));
     let _ = std::fs::remove_file(folder.join("work_output.png"));
-    let meta = DayMeta { classification: class, tier: tier.key.to_string(), complete: true };
+    let meta = DayMeta { classification: class, tier: wanted.to_string(), complete: true };
     std::fs::write(folder.join("day.json"), serde_json::to_string_pretty(&meta)?)?;
     Ok(())
 }
@@ -309,26 +387,60 @@ fn blend(original: &RgbImage, edited: &RgbImage, strength: f32) -> RgbImage {
     out
 }
 
-/// The best image for a time of day: the newest day that has that version, else the newest original.
-/// While today's set is being made, the newest day's quick colour version counts too.
-pub fn image_for_phase(key: &str) -> Option<PathBuf> {
+/// A day's picture for a time of day, if one is made: the shown model's, else the newest one
+/// another model made, else the quick colour version.
+fn made_for_day(day: &Path, key: &str, tier: &str) -> Option<PathBuf> {
+    let own = set_file(day, tier, key);
+    if own.exists() {
+        return Some(own);
+    }
+    let newest_other = sets_of(day)
+        .iter()
+        .map(|t| set_file(day, t, key))
+        .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p);
+    newest_other.or_else(|| Some(day.join(quick_name(key))).filter(|q| q.exists()))
+}
+
+/// The best image for a time of day: the newest day that has a version of it, else the newest
+/// original. While today's set is being made, the newest day's quick colour version counts too.
+pub fn image_for_phase(key: &str, tier: &str) -> Option<PathBuf> {
     let days = bing::local_days();
-    let name = phases::file_name(key);
-    let quick = quick_name(key);
     days.iter()
-        .flat_map(|d| [d.join(&name), d.join(&quick)])
-        .find(|p| p.exists())
+        .find_map(|d| made_for_day(d, key, tier))
         .or_else(|| days.first().map(|d| d.join("original.jpg")))
 }
 
 /// The picture for a time of day on one particular day (for the overview window), falling back
-/// like the desktop does: quick version, then the original.
-pub fn image_for_day(day: &Path, key: &str) -> PathBuf {
-    for name in [phases::file_name(key), quick_name(key)] {
-        let p = day.join(name);
-        if p.exists() {
-            return p;
-        }
+/// like the desktop does: another model's version, the quick version, then the original.
+pub fn image_for_day(day: &Path, key: &str, tier: &str) -> PathBuf {
+    made_for_day(day, key, tier).unwrap_or_else(|| day.join("original.jpg"))
+}
+
+#[cfg(test)]
+mod set_tests {
+    use super::*;
+
+    #[test]
+    fn old_days_move_into_their_models_set_and_others_fill_in() {
+        let day = std::env::temp_dir().join(format!("bdd-sets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&day);
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("original.jpg"), b"o").unwrap();
+        std::fs::write(day.join("01_midnight.jpg"), b"m").unwrap();
+        std::fs::write(day.join("thumb_01_midnight.jpg"), b"t").unwrap();
+        std::fs::write(day.join("day.json"), r#"{"classification":null,"tier":"balanced","complete":true}"#).unwrap();
+        migrate_day(&day);
+        // day.json didn't parse (null classification), so the loose set counts as colour grading.
+        let tier = if set_file(&day, "balanced", "midnight").exists() { "balanced" } else { "basic" };
+        assert!(set_file(&day, tier, "midnight").exists());
+        assert!(set_dir(&day, tier).join("thumb_01_midnight.jpg").exists());
+        assert!(!day.join("01_midnight.jpg").exists());
+        migrate_day(&day); // twice is harmless
+        // Another model's picture stands in until the shown model has made its own.
+        assert_eq!(image_for_day(&day, "midnight", "quality"), set_file(&day, tier, "midnight"));
+        assert_eq!(image_for_day(&day, "noon", "quality"), day.join("original.jpg"));
+        let _ = std::fs::remove_dir_all(&day);
     }
-    day.join("original.jpg")
 }
