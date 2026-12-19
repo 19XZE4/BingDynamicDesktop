@@ -72,6 +72,10 @@ pub struct Config {
     /// Wallpaper changes paused (the desktop keeps its current picture).
     pub paused: bool,
     pub setup_done: bool,
+
+    // --- Updates ------------------------------------------------------------
+    /// Check GitHub for a new version about twice a day and install it.
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -108,6 +112,7 @@ impl Default for Config {
             plugged_in_only: false,
             paused: false,
             setup_done: false,
+            auto_update: true,
         }
     }
 }

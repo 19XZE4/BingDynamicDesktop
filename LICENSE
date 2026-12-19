@@ -1,0 +1,19 @@
+Copyright (c) 2026 Ziobro Industries Corp. All rights reserved.
+
+This software and its source code are proprietary. The source is published for viewing only.
+
+You may download the released program from this repository's Releases page and run it on your
+own computers for personal use.
+
+No other rights are granted. Without prior written permission from Ziobro Industries Corp. you
+may not copy, modify, merge, publish, distribute, sublicense or sell this software or its source
+code, in whole or in part, or make works derived from it.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+Third-party components keep their own licences: the Inter font (ui/fonts/LICENSE-Inter.txt),
+Preact and htm (MIT), the Rust crates listed in Cargo.lock, and the AI models the app downloads
+(FLUX.1 [dev] weights are under a non-commercial licence).

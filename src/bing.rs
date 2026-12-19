@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{net, paths};
@@ -43,11 +43,18 @@ pub fn read_info(folder: &std::path::Path) -> Option<DayInfo> {
     std::fs::read_to_string(folder.join("bing.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
+/// True for a date in Bing's YYYYMMDD form: exactly 8 digits.
+fn valid_date(date: &str) -> bool {
+    date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit())
+}
+
 pub fn day_folder(date: &str) -> PathBuf {
-    let d = if date.len() == 8 {
+    let d = if valid_date(date) {
         format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
     } else {
-        date.to_string()
+        // Whatever it is, it must stay a plain folder name inside the images folder.
+        let safe: String = date.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        if safe.is_empty() { "unknown".to_string() } else { safe }
     };
     paths::images_dir().join(d)
 }
@@ -61,6 +68,12 @@ fn fetch_meta(market: &str) -> Result<ArchiveImage> {
 /// Download today's image once; later calls reuse the local copy. Returns the day folder.
 pub fn download_today(market: &str, uhd: bool) -> Result<(PathBuf, DayInfo)> {
     let meta = fetch_meta(market)?;
+    // The date becomes a folder name (and that folder may get deleted below), so only accept
+    // the plain YYYYMMDD form.
+    if !valid_date(&meta.startdate) {
+        let shown: String = meta.startdate.chars().take(20).collect();
+        bail!("Bing sent an unexpected date ({shown:?})");
+    }
     let folder = day_folder(&meta.startdate);
     let info_file = folder.join("bing.json");
     let original = folder.join("original.jpg");
@@ -131,5 +144,24 @@ pub fn cleanup(keep: usize) {
     for old in local_days().into_iter().skip(keep.max(1)) {
         log::info!("Removing old images {}", old.display());
         let _ = std::fs::remove_dir_all(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_dates_become_folders() {
+        assert!(valid_date("20261219"));
+        for bad in ["2026121", "202612190", "../../x1", "2026-12-1", "２０２６", "2026121a", ""] {
+            assert!(!valid_date(bad), "{bad:?}");
+        }
+        assert!(day_folder("20261219").ends_with("2026-12-19"));
+        let odd = day_folder("../../Windows");
+        assert_eq!(odd.parent().unwrap(), paths::images_dir());
+        assert_eq!(odd.file_name().unwrap(), "Windows");
+        assert_eq!(day_folder("C:\\").file_name().unwrap(), "C");
+        assert_eq!(day_folder("/..").file_name().unwrap(), "unknown");
     }
 }

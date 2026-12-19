@@ -254,15 +254,54 @@ pub fn sun_bounds(cfg: &Config, now: DateTime<Utc>) -> Bounds {
     b
 }
 
-/// Close up time of day `j` (it keeps no width; midnight goes to the very ends).
-pub fn collapse(b: &mut Bounds, j: usize) {
-    if j == 0 {
+/// Close up the removed times of day so they keep no width. A run of removed neighbours closes
+/// up as one, at its middle (closing them up one by one would bring one back). Midnight wraps
+/// round the day, so a run that includes it closes up at 00:00 and 24:00. If every time of day
+/// is removed, the removals are ignored. `ui/app.js` (collapseAll) does the same; keep them in step.
+pub fn collapse_removed(b: &mut Bounds, removed: &[usize]) {
+    let mut gone = [false; 11];
+    for &j in removed {
+        if j < 11 {
+            gone[j] = true;
+        }
+    }
+    if gone.iter().all(|&g| g) || !gone.iter().any(|&g| g) {
+        return;
+    }
+    if gone[0] {
         b[0] = 0;
         b[10] = 1440;
-    } else {
-        let mid = (b[j - 1] + b[j]) / 2;
-        b[j - 1] = mid;
-        b[j] = mid;
+        // Removed times right after midnight start (and end) at 00:00...
+        let mut j = 1;
+        while j <= 10 && gone[j] {
+            b[j] = 0;
+            j += 1;
+        }
+        // ...and the ones right before it at 24:00.
+        let mut j = 10;
+        while j >= 1 && gone[j] {
+            b[j - 1] = 1440;
+            j -= 1;
+        }
+    }
+    let mut s = 1;
+    while s <= 10 {
+        if !gone[s] {
+            s += 1;
+            continue;
+        }
+        let mut e = s;
+        while e < 10 && gone[e + 1] {
+            e += 1;
+        }
+        // A run touching midnight was closed up above.
+        if !(gone[0] && (s == 1 || e == 10)) {
+            let mid = (b[s - 1] + b[e]) / 2;
+            for k in s - 1..=e {
+                b[k] = mid;
+            }
+        }
+        s = e + 1;
     }
 }
 
@@ -272,25 +311,18 @@ pub fn bounds(cfg: &Config, now: DateTime<Utc>) -> Bounds {
         Ok(c) => c,
         Err(_) => sun_bounds(cfg, now),
     };
+    b[0] = b[0].min(1440);
     for k in 1..11 {
         b[k] = b[k].clamp(b[k - 1], 1440);
     }
-    for &j in &cfg.removed {
-        if j < 11 {
-            collapse(&mut b, j);
-        }
-    }
+    collapse_removed(&mut b, &cfg.removed);
     b
 }
 
 /// The sun's timeline with the user's removals applied ("Match the sun again").
 pub fn sun_bounds_with_removed(cfg: &Config, now: DateTime<Utc>) -> Bounds {
     let mut b = sun_bounds(cfg, now);
-    for &j in &cfg.removed {
-        if j < 11 {
-            collapse(&mut b, j);
-        }
-    }
+    collapse_removed(&mut b, &cfg.removed);
     b
 }
 
@@ -471,6 +503,105 @@ mod tests {
         let b = bounds(&cfg, now);
         assert_eq!((b[0], b[10]), (0, 1440));
         assert_ne!(phase_at(&b, 0.0), 0);
+    }
+
+    /// The times of day that show at some minute of the day.
+    fn live_phases(b: &Bounds) -> Vec<usize> {
+        let mut seen: Vec<usize> = (0..1440).map(|m| phase_at(b, m as f32 + 0.5)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen
+    }
+
+    /// The removed times never show, and every other time that showed still does (a neighbour
+    /// takes over a removed time's minutes, so it can only grow).
+    fn check_removed(before: &[usize], after: &[usize], removed: &[usize]) {
+        for j in removed {
+            assert!(!after.contains(j), "{j} still shows: {after:?}");
+        }
+        for j in before.iter().filter(|j| !removed.contains(j)) {
+            assert!(after.contains(j), "{j} vanished: {after:?}");
+        }
+    }
+
+    #[test]
+    fn adjacent_removals_stay_removed() {
+        let mut cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
+        let now = at("2026-12-18T17:00:00Z");
+        let sun = sun_bounds(&cfg, now);
+        let plain = live_phases(&bounds(&cfg, now));
+        let lm = phases::index_of("late_morning").unwrap();
+        let noon = phases::index_of("noon").unwrap();
+        for removed in [vec![lm, noon], vec![noon, lm]] {
+            cfg.removed = removed.clone();
+            let b = bounds(&cfg, now);
+            assert!(b.windows(2).all(|w| w[0] <= w[1]), "{b:?}");
+            assert_eq!((width_of(&b, lm), width_of(&b, noon)), (0, 0), "{b:?}");
+            check_removed(&plain, &live_phases(&b), &removed);
+            // Early morning and afternoon meet halfway across the gap.
+            assert_eq!(b[lm - 1], (sun[lm - 1] + sun[noon]) / 2);
+        }
+    }
+
+    #[test]
+    fn removals_round_midnight_close_up_at_the_ends_of_the_day() {
+        let mut cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
+        let now = at("2026-12-18T17:00:00Z");
+        let night = phases::index_of("night").unwrap();
+        let dawn = phases::index_of("morning_twilight").unwrap();
+        let plain = live_phases(&bounds(&cfg, now));
+        cfg.removed = vec![night, 0, dawn];
+        let b = bounds(&cfg, now);
+        assert!(b.windows(2).all(|w| w[0] <= w[1]), "{b:?}");
+        check_removed(&plain, &live_phases(&b), &cfg.removed);
+        assert_eq!((b[0], b[1], b[9], b[10]), (0, 0, 1440, 1440), "{b:?}");
+        // Midnight and night, in either order: night must not come back.
+        for removed in [vec![night, 0], vec![0, night]] {
+            cfg.removed = removed.clone();
+            check_removed(&plain, &live_phases(&bounds(&cfg, now)), &removed);
+        }
+    }
+
+    #[test]
+    fn removing_all_but_one_leaves_that_one_all_day() {
+        let mut cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
+        let now = at("2026-12-18T17:00:00Z");
+        for keep in 0..11 {
+            cfg.removed = (0..11).filter(|&j| j != keep).collect();
+            let b = bounds(&cfg, now);
+            assert!(b.windows(2).all(|w| w[0] <= w[1]), "{keep}: {b:?}");
+            assert_eq!(live_phases(&b), vec![keep], "{keep}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn removing_every_time_is_ignored() {
+        let mut cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
+        let now = at("2026-12-18T17:00:00Z");
+        let plain = bounds(&cfg, now);
+        cfg.removed = (0..11).collect();
+        assert_eq!(bounds(&cfg, now), plain);
+    }
+
+    #[test]
+    fn closing_up_again_changes_nothing() {
+        // The window saves closed-up times as custom times, and they're closed up again on load.
+        let cfg = Config { latitude: Some(40.7), longitude: Some(-74.0), ..Config::default() };
+        let now = at("2026-12-18T17:00:00Z");
+        for removed in [vec![4, 5], vec![10, 0, 1], vec![0, 3], vec![1, 2, 3, 7], vec![9, 10]] {
+            let mut b = sun_bounds(&cfg, now);
+            collapse_removed(&mut b, &removed);
+            let once = b;
+            collapse_removed(&mut b, &removed);
+            assert_eq!(b, once, "{removed:?}");
+        }
+    }
+
+    #[test]
+    fn bad_custom_times_dont_panic() {
+        let cfg = Config { custom_times: vec![5000, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100], ..Config::default() };
+        let b = bounds(&cfg, Utc::now());
+        assert!(b.windows(2).all(|w| w[0] <= w[1]) && b[10] <= 1440, "{b:?}");
     }
 
     #[test]

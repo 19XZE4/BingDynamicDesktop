@@ -1,9 +1,10 @@
 [package]
 name = "bing-dynamic-desktop"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Daily Bing wallpaper, re-lit by a local AI model for every time of day, switched by the sun."
-license = "MIT"
+license-file = "LICENSE"
+publish = false
 
 [[bin]]
 name = "bing-dynamic-desktop"
@@ -45,6 +46,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_Controls",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.20", default-features = false }
+gtk = "0.18"
 
 [profile.release]
 opt-level = 3

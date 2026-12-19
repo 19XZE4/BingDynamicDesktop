@@ -37,7 +37,7 @@ One scrolling page: when to make new wallpapers and what to show until they're r
 live picture of tonight), the AI model, where the daily picture comes from (Bing, Wikipedia's
 picture of the day, NASA's astronomy picture, or your own web address or folder), how many days
 to keep, 12/24-hour clock, picture fit, lock screen, start with Windows, only run the AI while
-plugged in, and location.
+plugged in, location, and updates.
 
 The tray menu is just *Open* and *Quit* for now. Left-click the icon to open the window.
 
@@ -86,11 +86,22 @@ under a non-commercial licence.
 ## Files
 
 It's portable: settings, pictures, the AI engine, models and logs all go in a `data` folder next
-to the exe (`config.json`, `images\`, `engine\`, `models\`, `app.log`). Move or delete the
-folder to move or remove the app. "Start with Windows" (off by default) is the only thing it
-writes outside that folder. If the exe's folder isn't writable, it uses
-`%LOCALAPPDATA%\BingDynamicDesktop\` instead.
-  (`app.log`, `engine.log` for the last AI run)
+to the exe (`config.json`, `images\`, `engine\`, `models\`, `update\`, `app.log`, and
+`engine.log` for the last AI run). Move or delete the folder to move or remove the app.
+"Start with Windows" (off by default) is the only thing it writes outside that folder. If the
+exe's folder isn't writable, it uses `%LOCALAPPDATA%\BingDynamicDesktop\` instead.
+
+## Updates
+
+In Settings, under **Updates**, *Check for updates* looks for a newer release on GitHub and, if
+there is one, downloads it, installs it and restarts the app. With *Install updates
+automatically* on (the default), the app in the tray does the same by itself about twice a day,
+then installs it once no pictures are being made and the window is closed.
+
+Downloads go in `data\update\`. The replaced exe and `WebView2Loader.dll` stay next to the new
+ones as `.old` files until the next start. Only release zips named
+`BingDynamicDesktop-vX.Y.Z-windows.zip` (or `-linux`, `-macos`) are picked up, so releases are
+made with `scripts/release.sh` (see [Releasing](#releasing)).
 
 ## The window
 
@@ -113,3 +124,27 @@ in `Cargo.lock` (newer tauri-macros/codegen releases don't match tauri 2.11.6).
 
 Command-line options: `--settings`, `--background`, `--once [--force]`, `--schedule`,
 `--process-folder <dir>`.
+
+### Releasing
+
+Installed copies update from GitHub releases, so make each one with `scripts/release.sh`, on
+Linux with mingw-w64, `zip` and a signed-in `gh`. Bump `version` in `Cargo.toml`, build once so
+`Cargo.lock` follows, commit, then:
+
+```sh
+scripts/release.sh 0.3.2 --dry-run          # checks and zips, only prints the git/GitHub steps
+scripts/release.sh 0.3.2 --notes notes.md   # the real thing (--linux adds a Linux zip)
+```
+
+It checks that the version matches `Cargo.toml` and is newer than the last release, that `main`
+is clean and up to date with GitHub, and that the tag is new. Then it builds the Windows exe,
+zips it with `WebView2Loader.dll` and this README as `BingDynamicDesktop-vX.Y.Z-windows.zip` in
+place of the old zip in `dist/`, commits ("Add Windows build vX.Y.Z"), tags `vX.Y.Z`, pushes,
+creates the GitHub release with the zips, and checks that GitHub lists it as the latest release.
+Without `--notes`, the release text is the list of commits since the last tag. `SKIP_BUILD=1`
+makes a dry run skip the builds.
+
+## Licence
+
+© 2026 Ziobro Industries Corp. All rights reserved. The source is here to read, and the
+released program is free to download and use. It is not open source: see [LICENSE](LICENSE).

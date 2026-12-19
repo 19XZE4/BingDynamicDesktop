@@ -36,6 +36,10 @@ pub struct Status {
     pub held: String,
     /// Waiting for the charger (only when "Only run the AI while plugged in" is on).
     pub waiting_for_power: bool,
+    /// The background app's version (the window compares it with its own).
+    pub version: String,
+    /// A downloaded update waiting for the window to close before it's installed.
+    pub update_ready: String,
 }
 
 pub type Shared = Arc<Mutex<Status>>;

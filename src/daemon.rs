@@ -9,11 +9,13 @@ use chrono::{Local, Utc};
 
 use crate::config::Config;
 use crate::status::{self, Shared};
-use crate::{engine, hardware, paths, phases, pipeline, solar, winsys};
+use crate::{engine, hardware, paths, phases, pipeline, solar, update, winsys};
 
 const BING_CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10 * 60);
 const WALLPAPER_CHECK_EVERY: Duration = Duration::from_secs(20);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(3 * 60);
 
 pub struct Daemon {
     pub cfg: Config,
@@ -28,6 +30,13 @@ pub struct Daemon {
     /// A wallpaper picked in the overview window; the sun is ignored until "live".
     held: Option<PathBuf>,
     installer: Option<JoinHandle<()>>,
+    /// Automatic update: checks GitHub and downloads; hands back the staged new version.
+    updater: Option<JoinHandle<Option<(String, PathBuf)>>>,
+    next_update_check: Instant,
+    /// A downloaded update waiting for a quiet moment to be installed.
+    ready_update: Option<(String, PathBuf)>,
+    /// Set when the background app should close (after an update, or the "quit" command).
+    pub quit_requested: bool,
 }
 
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
@@ -38,10 +47,12 @@ impl Daemon {
     pub fn new() -> Self {
         let cfg = Config::load();
         winsys::set_run_at_startup(cfg.run_at_startup);
+        let status = status::new_shared();
+        status::update(&status, |s| s.version = env!("CARGO_PKG_VERSION").into());
         Self {
             config_mtime: mtime(&paths::config_file()),
             cfg,
-            status: status::new_shared(),
+            status,
             worker: None,
             next_bing_check: Instant::now(),
             next_wallpaper_check: Instant::now(),
@@ -49,6 +60,12 @@ impl Daemon {
             last_lock_screen: None,
             held: None,
             installer: None,
+            updater: None,
+            ready_update: None,
+            // With a local test server set, check almost straight away.
+            next_update_check: Instant::now()
+                + if update::test_url().is_some() { Duration::from_secs(5) } else { FIRST_UPDATE_CHECK },
+            quit_requested: false,
         }
     }
 
@@ -145,8 +162,17 @@ impl Daemon {
         let file = paths::command_file();
         let Ok(text) = std::fs::read_to_string(&file) else { return };
         let _ = std::fs::remove_file(&file);
-        for line in text.lines() {
+        // Arrow keys in the window can queue many picks; only the last hold/live matters.
+        let lines: Vec<&str> = text.lines().collect();
+        let last_pick = lines.iter().rposition(|l| {
+            let l = l.trim();
+            l == "live" || l.starts_with("hold ")
+        });
+        for (i, line) in lines.iter().enumerate() {
             let line = line.trim();
+            if (line == "live" || line.starts_with("hold ")) && Some(i) != last_pick {
+                continue;
+            }
             let (cmd, arg) = line.split_once(' ').map(|(c, a)| (c, a.trim())).unwrap_or((line, ""));
             match cmd {
                 "" => {}
@@ -172,6 +198,14 @@ impl Daemon {
                     self.apply_wallpaper();
                 }
                 "install" => self.start_install(arg),
+                // "quit <version>" comes from a copy that just installed <version>: every older
+                // copy closes, but the new one (which may already be running) stays.
+                "quit" => {
+                    if arg.is_empty() || arg != env!("CARGO_PKG_VERSION") {
+                        log::info!("Closing for an update to {arg}");
+                        self.quit_requested = true;
+                    }
+                }
                 "cancel-install" => engine::INSTALL_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst),
                 "uninstall" => {
                     let t = engine::tier(arg);
@@ -254,6 +288,9 @@ impl Daemon {
     pub fn tick(&mut self) {
         self.reload_config_if_changed();
         self.handle_commands();
+        if self.quit_requested {
+            return;
+        }
         let now = Instant::now();
 
         // Collect a finished worker.
@@ -280,6 +317,72 @@ impl Daemon {
             self.next_wallpaper_check = now + WALLPAPER_CHECK_EVERY;
             self.apply_wallpaper();
         }
+        self.auto_update(now);
+    }
+
+    /// About twice a day: look for a new version on GitHub and download it. It's installed (and
+    /// the app restarts into it) once nothing is being made and the window is closed; until then
+    /// Settings says it's waiting.
+    fn auto_update(&mut self, now: Instant) {
+        if let Some(u) = &self.updater {
+            if !u.is_finished() {
+                return;
+            }
+            if let Some((version, staged)) = self.updater.take().and_then(|u| u.join().ok().flatten()) {
+                status::update(&self.status, |s| s.update_ready = version.clone());
+                self.ready_update = Some((version, staged));
+            }
+        }
+        if let Some((version, staged)) = &self.ready_update {
+            if self.busy() || self.installing() || winsys::window_open() {
+                return;
+            }
+            let (version, staged) = (version.clone(), staged.clone());
+            self.ready_update = None;
+            status::update(&self.status, |s| s.update_ready.clear());
+            if !staged.exists() {
+                return; // already installed by the window, or cleaned up
+            }
+            let Ok(exe) = std::env::current_exe() else { return };
+            log::info!("Installing update {version}");
+            match update::install(&staged) {
+                Ok(installed) => match update::relaunch(&exe, false) {
+                    Ok(()) => {
+                        log::info!("Updated to {version}; restarting");
+                        self.quit_requested = true;
+                    }
+                    Err(e) => {
+                        log::warn!("The new version {version} couldn't be started ({e}); keeping this one");
+                        update::rollback(&installed);
+                    }
+                },
+                Err(e) => log::warn!("Update {version} couldn't be installed: {e:#}"),
+            }
+            return;
+        }
+        if !self.cfg.auto_update || now < self.next_update_check {
+            return;
+        }
+        self.next_update_check = now + UPDATE_CHECK_EVERY;
+        self.updater = Some(std::thread::spawn(|| {
+            let rel = match update::check() {
+                Ok(Some(r)) => r,
+                Ok(None) => return None,
+                Err(e) => {
+                    log::info!("Update check failed: {e:#}");
+                    return None;
+                }
+            };
+            log::info!("Downloading update {}", rel.version);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            match update::download(&rel, |_, _| {}, &cancel) {
+                Ok(dir) => Some((rel.version, dir)),
+                Err(e) => {
+                    log::warn!("Update download failed: {e:#}");
+                    None
+                }
+            }
+        }));
     }
 
     /// Ask Bing for today's image; the worker skips everything that's already done, so this
@@ -339,7 +442,10 @@ impl Daemon {
 /// Open the main window (a separate process, so the background app stays small).
 pub fn open_settings() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+        if let Ok(mut child) = std::process::Command::new(exe).arg("--settings").spawn() {
+            // Wait for it in the background so it doesn't linger as a zombie on Linux/macOS.
+            std::thread::spawn(move || child.wait());
+        }
     }
 }
 

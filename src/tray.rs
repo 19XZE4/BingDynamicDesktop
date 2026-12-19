@@ -86,6 +86,10 @@ pub fn run(mut daemon: Daemon) {
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_secs(1);
             daemon.tick();
+            if daemon.quit_requested {
+                engine::kill_running();
+                return;
+            }
             let tip = daemon.tooltip();
             if tip != last_tooltip {
                 let _ = tray.set_tooltip(Some(&tip));
