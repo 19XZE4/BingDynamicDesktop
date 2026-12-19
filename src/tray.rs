@@ -2,14 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
 };
 
 use crate::daemon::{self, Daemon};
-use crate::{engine, paths, winsys};
+use crate::engine;
 
 /// A small sun drawn in code, so the exe needs no icon file.
 fn sun_icon() -> Icon {
@@ -35,28 +35,15 @@ fn sun_icon() -> Icon {
     Icon::from_rgba(rgba, size, size).expect("icon")
 }
 
+/// Kept to a minimum for now: open the window, or quit.
 pub fn run(mut daemon: Daemon) {
-    let status_item = MenuItem::new("Starting…", false, None);
-    let settings = MenuItem::new("Settings…", true, None);
-    let refresh = MenuItem::new("Check for a new image now", true, None);
-    let regenerate = MenuItem::new("Remake today's images", true, None);
-    let pause = CheckMenuItem::new("Pause wallpaper changes", true, daemon.cfg.paused, None);
-    let open_images = MenuItem::new("Open images folder", true, None);
+    let open = MenuItem::new("Open Bing Dynamic Desktop", true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[
-        &status_item,
-        &PredefinedMenuItem::separator(),
-        &settings,
-        &refresh,
-        &regenerate,
-        &pause,
-        &open_images,
-        &PredefinedMenuItem::separator(),
-        &quit,
-    ]);
+    let _ = menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit]);
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("Bing Dynamic Desktop")
         .with_icon(sun_icon())
         .build()
@@ -84,36 +71,24 @@ pub fn run(mut daemon: Daemon) {
             }
         }
         while let Ok(ev) = menu_rx.try_recv() {
-            if ev.id == settings.id() {
+            if ev.id == open.id() {
                 daemon::open_settings();
-            } else if ev.id == refresh.id() {
-                daemon.start_update(false);
-            } else if ev.id == regenerate.id() {
-                daemon.start_update(true);
-            } else if ev.id == pause.id() {
-                daemon.set_paused(pause.is_checked());
-            } else if ev.id == open_images.id() {
-                winsys::open_folder(&paths::images_dir());
             } else if ev.id == quit.id() {
                 engine::kill_running();
                 return;
             }
         }
         while let Ok(ev) = tray_rx.try_recv() {
-            if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = ev {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
                 daemon::open_settings();
             }
         }
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_secs(1);
             daemon.tick();
-            pause.set_checked(daemon.cfg.paused);
             let tip = daemon.tooltip();
             if tip != last_tooltip {
                 let _ = tray.set_tooltip(Some(&tip));
-                let first = tip.lines().nth(1).unwrap_or("").to_string();
-                let busy = tip.lines().nth(2).map(|l| format!(" · {l}")).unwrap_or_default();
-                status_item.set_text(format!("{first}{busy}"));
                 last_tooltip = tip;
             }
         }

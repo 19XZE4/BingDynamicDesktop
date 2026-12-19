@@ -9,7 +9,7 @@ use chrono::{Local, Utc};
 
 use crate::config::Config;
 use crate::status::{self, Shared};
-use crate::{paths, phases, pipeline, solar, winsys};
+use crate::{engine, hardware, paths, phases, pipeline, solar, winsys};
 
 const BING_CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10 * 60);
@@ -22,7 +22,12 @@ pub struct Daemon {
     worker: Option<JoinHandle<bool>>,
     next_bing_check: Instant,
     next_wallpaper_check: Instant,
-    last_wallpaper: Option<PathBuf>,
+    /// The wallpaper last set, with its file time (a remade picture at the same path counts as new).
+    last_wallpaper: Option<(PathBuf, Option<SystemTime>)>,
+    last_lock_screen: Option<PathBuf>,
+    /// A wallpaper picked in the overview window; the sun is ignored until "live".
+    held: Option<PathBuf>,
+    installer: Option<JoinHandle<()>>,
 }
 
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
@@ -41,6 +46,9 @@ impl Daemon {
             next_bing_check: Instant::now(),
             next_wallpaper_check: Instant::now(),
             last_wallpaper: None,
+            last_lock_screen: None,
+            held: None,
+            installer: None,
         }
     }
 
@@ -48,11 +56,39 @@ impl Daemon {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
+    /// Why the AI shouldn't run right now, if there's a reason.
+    fn blocked(&self) -> Option<&'static str> {
+        if self.cfg.ai_paused {
+            return Some("Paused");
+        }
+        if self.cfg.plugged_in_only && winsys::on_battery() {
+            return Some("Waiting for the charger");
+        }
+        None
+    }
+
+    /// In "at a set time" mode, whether today's time has come.
+    fn run_time_reached(&self) -> bool {
+        if self.cfg.run_mode != "time" {
+            return true;
+        }
+        let Some(at) = solar::parse_hhmm(&self.cfg.run_at) else { return true };
+        Local::now().time() >= at
+    }
+
     /// Start the daily job in the background (no-op if it's already running).
     pub fn start_update(&mut self, force_regenerate: bool) {
         if self.busy() {
             return;
         }
+        if let Some(why) = self.blocked() {
+            status::update(&self.status, |s| {
+                s.activity = why.into();
+                s.waiting_for_power = why.starts_with("Waiting");
+            });
+            return;
+        }
+        status::update(&self.status, |s| s.waiting_for_power = false);
         let cfg = self.cfg.clone();
         let shared = self.status.clone();
         self.worker = Some(std::thread::spawn(move || {
@@ -67,26 +103,38 @@ impl Daemon {
         self.next_wallpaper_check = Instant::now() + Duration::from_secs(5);
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn set_paused(&mut self, paused: bool) {
-        self.cfg.paused = paused;
-        let _ = self.cfg.save();
-        self.config_mtime = mtime(&paths::config_file());
-        self.last_wallpaper = None;
-    }
-
     fn reload_config_if_changed(&mut self) {
         let m = mtime(&paths::config_file());
         if m != self.config_mtime {
             self.config_mtime = m;
             let new = Config::load();
-            let regenerate = new.model_tier != self.cfg.model_tier || new.backend != self.cfg.backend;
-            let market_changed = new.bing_market != self.cfg.bing_market;
+            let recheck = new.model_tier != self.cfg.model_tier
+                || new.backend != self.cfg.backend
+                || new.bing_market != self.cfg.bing_market
+                || new.source != self.cfg.source
+                || new.custom_source != self.cfg.custom_source
+                || new.removed != self.cfg.removed
+                || new.run_mode != self.cfg.run_mode
+                || new.run_at != self.cfg.run_at
+                || (self.cfg.ai_paused && !new.ai_paused);
+            let pause_now = new.ai_paused && !self.cfg.ai_paused;
+            let model_changed = new.model_tier != self.cfg.model_tier;
+            let fit_changed = new.fit != self.cfg.fit;
+            let lock_turned_on = new.lock_screen && !self.cfg.lock_screen;
             winsys::set_run_at_startup(new.run_at_startup);
             self.cfg = new;
-            self.last_wallpaper = None;
+            if fit_changed {
+                self.last_wallpaper = None;
+            }
+            if lock_turned_on {
+                self.last_lock_screen = None;
+            }
             self.next_wallpaper_check = Instant::now();
-            if market_changed || regenerate {
+            if pause_now || (model_changed && self.busy()) {
+                // Stop the running job; a model change restarts it with the new model.
+                engine::kill_running();
+            }
+            if recheck {
                 self.next_bing_check = Instant::now();
             }
             log::info!("Settings changed; reloaded");
@@ -95,14 +143,111 @@ impl Daemon {
 
     fn handle_commands(&mut self) {
         let file = paths::command_file();
-        if let Ok(cmd) = std::fs::read_to_string(&file) {
-            let _ = std::fs::remove_file(&file);
-            match cmd.trim() {
-                "regenerate" => self.start_update(true),
+        let Ok(text) = std::fs::read_to_string(&file) else { return };
+        let _ = std::fs::remove_file(&file);
+        for line in text.lines() {
+            let line = line.trim();
+            let (cmd, arg) = line.split_once(' ').map(|(c, a)| (c, a.trim())).unwrap_or((line, ""));
+            match cmd {
+                "" => {}
+                "regenerate" => {
+                    if self.busy() {
+                        engine::kill_running();
+                        if let Some(w) = self.worker.take() {
+                            let _ = w.join();
+                        }
+                    }
+                    self.start_update(true)
+                }
                 "refresh" => self.start_update(false),
+                "hold" => {
+                    let p = PathBuf::from(arg);
+                    if p.exists() {
+                        self.held = Some(p);
+                        self.apply_wallpaper();
+                    }
+                }
+                "live" => {
+                    self.held = None;
+                    self.apply_wallpaper();
+                }
+                "install" => self.start_install(arg),
+                "cancel-install" => engine::INSTALL_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst),
+                "uninstall" => {
+                    let t = engine::tier(arg);
+                    if self.installing() && self.status.lock().unwrap().install_tier == t.key {
+                        engine::INSTALL_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        engine::uninstall(t);
+                    }
+                }
                 other => log::warn!("Unknown command {other:?}"),
             }
         }
+    }
+
+    fn installing(&self) -> bool {
+        self.installer.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
+    /// Download a model tier from Settings, with progress for its row.
+    fn start_install(&mut self, key: &str) {
+        if self.installing() {
+            return;
+        }
+        let tier = engine::tier(key);
+        if tier.kontext.is_none() {
+            return;
+        }
+        engine::INSTALL_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+        let shared = self.status.clone();
+        let cfg = self.cfg.clone();
+        status::update(&shared, |s| {
+            s.install_tier = tier.key.into();
+            s.install_progress = 0.0;
+            s.install_text = "Starting download".into();
+            s.install_error.clear();
+        });
+        self.installer = Some(std::thread::spawn(move || {
+            let hw = hardware::detect();
+            let (_, backend) = pipeline::resolve(&cfg, &hw);
+            let total = engine::download_gb(tier) as f64 * 1e9;
+            let mut done_before = 0f64;
+            let mut last_total: Option<u64> = None;
+            let mut last_done = 0u64;
+            let started = Instant::now();
+            let mut prog = |_what: &str, d: u64, t: Option<u64>| {
+                if t != last_total || d < last_done {
+                    done_before += last_done as f64;
+                    last_total = t;
+                }
+                last_done = d;
+                let got = done_before + d as f64;
+                let frac = (got / total.max(1.0)).clamp(0.0, 0.99) as f32;
+                let secs = started.elapsed().as_secs_f64();
+                let rate = if secs > 2.0 { got / secs } else { 0.0 };
+                let left = if rate > 0.0 { ((total - got).max(0.0) / rate / 60.0).ceil() as u32 } else { 0 };
+                let eta = if left > 0 { format!(" · about {left} min left") } else { String::new() };
+                status::update(&shared, |s| {
+                    s.install_progress = frac;
+                    s.install_text = format!("Downloading · {:.1} of {:.0} GB · {}%{eta}", got / 1e9, total / 1e9, (frac * 100.0).round());
+                });
+            };
+            let cancel = &engine::INSTALL_CANCEL;
+            let result = engine::ensure_engine(backend, &mut prog, cancel)
+                .or_else(|e| if cfg!(windows) { Err(e) } else { Ok(PathBuf::new()) })
+                .and_then(|_| engine::ensure_models(tier, &mut prog, cancel));
+            status::update(&shared, |s| {
+                s.install_tier.clear();
+                s.install_progress = 0.0;
+                s.install_text.clear();
+                match &result {
+                    Ok(_) => log::info!("Installed {}", tier.key),
+                    Err(e) if format!("{e:#}").contains("cancelled") => log::info!("Install of {} cancelled", tier.key),
+                    Err(e) => s.install_error = format!("{}: {e:#}", tier.label),
+                }
+            });
+        }));
     }
 
     /// Call about once a second.
@@ -116,14 +261,19 @@ impl Daemon {
             if w.is_finished() {
                 let ok = self.worker.take().unwrap().join().unwrap_or(false);
                 self.next_bing_check = now + if ok { BING_CHECK_EVERY } else { RETRY_AFTER_ERROR };
-                self.last_wallpaper = None;
                 self.next_wallpaper_check = now;
             }
         }
 
-        if self.cfg.setup_done && now >= self.next_bing_check && !self.busy() {
+        if self.cfg.setup_done && now >= self.next_bing_check && !self.busy() && self.run_time_reached() {
             self.next_bing_check = now + BING_CHECK_EVERY;
             self.check_bing();
+        }
+        // Unplugged with "only while plugged in" on: stop and wait for the charger.
+        if self.busy() && self.cfg.plugged_in_only && now >= self.next_wallpaper_check && winsys::on_battery() {
+            log::info!("On battery; pausing the AI until the charger is back");
+            engine::kill_running();
+            self.next_bing_check = now + Duration::from_secs(60);
         }
 
         if now >= self.next_wallpaper_check {
@@ -146,17 +296,24 @@ impl Daemon {
             s.current_phase = label.to_string();
             s.next_change = next_txt.clone();
         });
-        if self.cfg.paused {
+        let held = self.held.clone();
+        status::update(&self.status, |s| s.held = held.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+        if self.cfg.paused && held.is_none() {
             return;
         }
-        let Some(img) = pipeline::image_for_phase(phase) else { return };
-        if self.last_wallpaper.as_ref() == Some(&img) {
+        let Some(img) = held.or_else(|| pipeline::image_for_phase(phase)) else { return };
+        let stamp = (img.clone(), mtime(&img));
+        if self.last_wallpaper.as_ref() == Some(&stamp) {
             return;
         }
-        if winsys::set_wallpaper(&img) || !cfg!(windows) {
+        if winsys::set_wallpaper(&img, &self.cfg.fit) || !cfg!(windows) {
             log::info!("Wallpaper -> {} ({label})", img.display());
             status::update(&self.status, |s| s.wallpaper = img.display().to_string());
-            self.last_wallpaper = Some(img);
+            self.last_wallpaper = Some(stamp);
+            if self.cfg.lock_screen && self.last_lock_screen.as_ref() != Some(&img) {
+                self.last_lock_screen = Some(img.clone());
+                std::thread::spawn(move || winsys::set_lock_screen(&img));
+            }
         }
     }
 
@@ -179,8 +336,18 @@ impl Daemon {
     }
 }
 
+/// Open the main window (a separate process, so the background app stays small).
 pub fn open_settings() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--settings").spawn();
+    }
+}
+
+/// Send a request to the background app (used by the window process).
+pub fn send_command(cmd: &str) {
+    use std::io::Write;
+    paths::ensure_dirs();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(paths::command_file()) {
+        let _ = writeln!(f, "{cmd}");
     }
 }

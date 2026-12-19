@@ -27,9 +27,20 @@ struct ArchiveImage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DayInfo {
     pub date: String, // YYYYMMDD
+    /// bing | wikipedia | apod | custom
+    #[serde(default = "default_source")]
+    pub source: String,
     pub title: String,
     pub copyright: String,
     pub url: String,
+}
+
+fn default_source() -> String {
+    "bing".into()
+}
+
+pub fn read_info(folder: &std::path::Path) -> Option<DayInfo> {
+    std::fs::read_to_string(folder.join("bing.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
 pub fn day_folder(date: &str) -> PathBuf {
@@ -54,11 +65,13 @@ pub fn download_today(market: &str, uhd: bool) -> Result<(PathBuf, DayInfo)> {
     let info_file = folder.join("bing.json");
     let original = folder.join("original.jpg");
     if original.exists() {
-        if let Ok(text) = std::fs::read_to_string(&info_file) {
-            if let Ok(info) = serde_json::from_str::<DayInfo>(&text) {
+        if let Some(info) = read_info(&folder) {
+            if info.source == "bing" {
                 return Ok((folder, info));
             }
         }
+        // Another source's picture is there: Bing's replaces it.
+        let _ = std::fs::remove_dir_all(&folder);
     }
     std::fs::create_dir_all(&folder)?;
     let base = format!("https://www.bing.com{}", meta.urlbase);
@@ -75,6 +88,7 @@ pub fn download_today(market: &str, uhd: bool) -> Result<(PathBuf, DayInfo)> {
             Ok(()) => {
                 let info = DayInfo {
                     date: meta.startdate.clone(),
+                    source: "bing".into(),
                     title: meta.title.clone(),
                     copyright: meta.copyright.clone(),
                     url,
@@ -104,6 +118,12 @@ pub fn local_days() -> Vec<PathBuf> {
     days.sort();
     days.reverse();
     days
+}
+
+/// A short title for a day, e.g. "Lake Bled, Slovenia".
+pub fn short_title(info: &DayInfo) -> String {
+    let t = if info.title.is_empty() { &info.copyright } else { &info.title };
+    t.split(" (©").next().unwrap_or(t).trim().to_string()
 }
 
 /// Delete day folders beyond the newest `keep`.
