@@ -499,7 +499,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const S = snap.status;
   // "Check for new picture": "Checking…" until the background app answers, then its answer
   // for a few seconds.
-  const SRC_NAMES = { bing: 'Bing', wikipedia: 'Wikipedia', nasa: 'NASA', custom: 'your source' };
+  const SRC_NAMES = { bing: 'Bing', wikipedia: 'Wikipedia', apod: 'NASA', custom: 'your source' };
   const srcName = SRC_NAMES[cfg.source] || 'Bing';
   const sentAt = st.checkSent || 0;
   const nowS = Date.now() / 1000;

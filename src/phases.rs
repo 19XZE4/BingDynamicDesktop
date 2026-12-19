@@ -69,9 +69,10 @@ pub const PHASES: [Phase; 11] = [
     },
     Phase {
         key: "sunset", label: "Sunset",
-        look: "sunset: a dramatic orange and red sky with the sun setting on the horizon",
-        exposure: 0.72, contrast: 1.08, saturation: 1.2, tint: [1.2, 0.88, 0.72],
-        sky_glow: Some([1.0, 0.45, 0.25, 0.35]), vignette: 0.2, lights: false,
+        // Kept gentle: FLUX Kontext overdoes the red when asked for a "dramatic" sunset.
+        look: "sunset: the sun low on the horizon, warm golden light and a soft peach and amber sky with natural colours",
+        exposure: 0.75, contrast: 1.06, saturation: 1.14, tint: [1.17, 0.94, 0.76],
+        sky_glow: Some([1.0, 0.60, 0.30, 0.32]), vignette: 0.15, lights: false,
     },
     Phase {
         key: "evening_twilight", label: "Evening twilight",

@@ -150,7 +150,19 @@ fn resolve(cfg: &Config, key: &str) -> Result<Found> {
     }
 }
 
+/// Wikipedia's picture of the day: the featured-content feed first, then (if that fails) the
+/// MediaWiki API that every Wikipedia page runs on.
 fn wikipedia() -> Result<Found> {
+    match wikipedia_feed() {
+        Ok(f) => Ok(f),
+        Err(feed_err) => {
+            log::info!("Wikipedia's feed didn't work ({feed_err:#}); asking the MediaWiki API");
+            wikipedia_action_api().map_err(|e| e.context(format!("and the feed failed too: {feed_err:#}")))
+        }
+    }
+}
+
+fn wikipedia_feed() -> Result<Found> {
     #[derive(Deserialize)]
     struct Feed {
         image: Option<Img>,
@@ -200,7 +212,104 @@ fn wikipedia() -> Result<Found> {
     Ok(Found { date: today(), title, copyright: img.artist.map(|a| a.text).unwrap_or_default(), location })
 }
 
+/// Wikipedia's documented way: the day's `Template:POTD/YYYY-MM-DD` page names the file, and the
+/// file's `imageinfo` gives a JPEG/PNG rendering no wider than MAX_WIDTH plus its credits.
+fn wikipedia_action_api() -> Result<Found> {
+    let d = Local::now();
+    let api = "https://en.wikipedia.org/w/api.php?format=json&formatversion=2&action=query";
+    let t: serde_json::Value = net::get_json(&format!(
+        "{api}&prop=images&imlimit=5&titles=Template:POTD/{:04}-{:02}-{:02}",
+        d.year(), d.month(), d.day()
+    ))?;
+    let file = potd_file(&t).ok_or_else(|| anyhow!("Wikipedia has no picture of the day yet"))?;
+    let enc = percent_encoding::utf8_percent_encode(&file, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let info: serde_json::Value = net::get_json(&format!(
+        "{api}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth={MAX_WIDTH}&titles={enc}"
+    ))?;
+    potd_found(&file, &info)
+}
+
+/// The first picture file named on the POTD template page.
+fn potd_file(v: &serde_json::Value) -> Option<String> {
+    v["query"]["pages"][0]["images"].as_array()?.iter().filter_map(|i| i["title"].as_str()).find(|t| {
+        let l = t.to_ascii_lowercase();
+        [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"].iter().any(|e| l.ends_with(e))
+    }).map(str::to_string)
+}
+
+fn strip_html(s: &str) -> String {
+    let mut out = String::new();
+    let mut tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => tag = true,
+            '>' => tag = false,
+            c if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#039;", "'").replace("&nbsp;", " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn potd_found(file: &str, v: &serde_json::Value) -> Result<Found> {
+    let ii = &v["query"]["pages"][0]["imageinfo"][0];
+    let full = ii["url"].as_str().unwrap_or("");
+    let lower = full.to_ascii_lowercase();
+    // The original when it's already a JPEG/PNG of a sensible size, else Wikimedia's rendering.
+    let small_enough = ii["width"].as_u64().is_some_and(|w| w <= MAX_WIDTH as u64);
+    let location = if (lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png")) && small_enough {
+        full.to_string()
+    } else {
+        ii["thumburl"].as_str().filter(|u| !u.is_empty()).unwrap_or(full).to_string()
+    };
+    if location.is_empty() {
+        bail!("Wikipedia's picture of the day has no file");
+    }
+    let meta = &ii["extmetadata"];
+    let desc = strip_html(meta["ImageDescription"]["value"].as_str().unwrap_or(""));
+    let title = if desc.is_empty() {
+        file.trim_start_matches("File:").rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or_else(|| file.to_string())
+    } else {
+        desc
+    };
+    Ok(Found {
+        date: today(),
+        title: title.chars().take(90).collect(),
+        copyright: strip_html(meta["Artist"]["value"].as_str().unwrap_or("")),
+        location,
+    })
+}
+
+/// NASA's Astronomy Picture of the Day: the official API, then (if it's down or over its limit)
+/// the APOD page itself.
 fn apod() -> Result<Found> {
+    match apod_api() {
+        Ok(f) => Ok(f),
+        Err(e) if format!("{e:#}").contains("not a picture") => Err(e),
+        Err(api_err) => {
+            log::info!("NASA's API didn't work ({api_err:#}); reading the APOD page");
+            let html = net::get_text("https://apod.nasa.gov/apod/astropix.html")
+                .map_err(|e| e.context(format!("and the API failed too: {api_err:#}")))?;
+            apod_from_page(&html)
+        }
+    }
+}
+
+/// Today's picture from the APOD page: the big picture is the first link into `image/`.
+fn apod_from_page(html: &str) -> Result<Found> {
+    let lower = html.to_ascii_lowercase();
+    let at = lower.find("href=\"image/").ok_or_else(|| anyhow!("NASA's picture of the day isn't a picture today (maybe a video)"))?;
+    let start = at + "href=\"".len();
+    let end = start + lower[start..].find('"').ok_or_else(|| anyhow!("couldn't read NASA's page"))?;
+    let path = &html[start..end];
+    let title = lower.find("<b>").and_then(|b| {
+        let rest = &html[b + 3..];
+        rest.find("</b>").map(|e| strip_html(&rest[..e]))
+    }).unwrap_or_default();
+    Ok(Found { date: today(), title, copyright: String::new(), location: format!("https://apod.nasa.gov/apod/{path}") })
+}
+
+fn apod_api() -> Result<Found> {
     #[derive(Deserialize)]
     struct Apod {
         media_type: String,
@@ -255,4 +364,36 @@ fn custom(src: &str) -> Result<Found> {
         return Ok(Found { date: today(), title, copyright: String::new(), location: src.to_string() });
     }
     bail!("{src} isn't a web address, a picture or a folder of pictures")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_wikipedia_action_api() {
+        let t: serde_json::Value = serde_json::from_str(r#"{"batchcomplete":true,"query":{"pages":[{"ns":10,"title":"Template:POTD/2026-12-19",
+            "images":[{"ns":6,"title":"File:Commons-logo.svg"},{"ns":6,"title":"File:Lake Bled, Slovenia.jpg"}]}]}}"#).unwrap();
+        let file = potd_file(&t).unwrap();
+        assert_eq!(file, "File:Lake Bled, Slovenia.jpg");
+        let info: serde_json::Value = serde_json::from_str(r#"{"query":{"pages":[{"title":"File:Lake Bled, Slovenia.jpg","imageinfo":[{
+            "url":"https://upload.wikimedia.org/wikipedia/commons/a/ab/Lake_Bled.jpg","width":6000,"height":4000,
+            "thumburl":"https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Lake_Bled.jpg/3840px-Lake_Bled.jpg",
+            "extmetadata":{"ImageDescription":{"value":"<p>Lake <b>Bled</b> &amp; its island</p>"},"Artist":{"value":"<a href=\"x\">Jane Doe</a>"}}}]}]}}"#).unwrap();
+        let f = potd_found(&file, &info).unwrap();
+        assert!(f.location.contains("3840px-"), "big originals use the rendering: {}", f.location);
+        assert_eq!(f.title, "Lake Bled & its island");
+        assert_eq!(f.copyright, "Jane Doe");
+    }
+
+    #[test]
+    fn reads_apod_page() {
+        let html = r#"<html><center><h1> Astronomy Picture of the Day </h1><p><a href="archivepix.html">Discover the cosmos!</a>
+            <p>2026 December 19<br><a href="image/2612/Horsehead_Big.jpg"><IMG SRC="image/2612/Horsehead_1024.jpg"></a></center>
+            <center><b> The Horsehead Nebula </b> <br> <b> Image Credit: </b> Someone</center>"#;
+        let f = apod_from_page(html).unwrap();
+        assert_eq!(f.location, "https://apod.nasa.gov/apod/image/2612/Horsehead_Big.jpg");
+        assert_eq!(f.title, "The Horsehead Nebula");
+        assert!(apod_from_page("<iframe src=\"https://youtube.com/x\"></iframe>").is_err());
+    }
 }

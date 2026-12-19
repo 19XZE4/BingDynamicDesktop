@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
 
-pub const USER_AGENT: &str = concat!("BingDynamicDesktop/", env!("CARGO_PKG_VERSION"));
+/// Says what the app is and where to find it (Wikimedia refuses requests without this).
+pub const USER_AGENT: &str =
+    concat!("BingDynamicDesktop/", env!("CARGO_PKG_VERSION"), " (+https://github.com/19XZE4/BingDynamicDesktop)");
 
 pub fn agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
@@ -34,6 +36,11 @@ pub fn agent() -> &'static Agent {
 pub fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
     let mut resp = agent().get(url).call().with_context(|| format!("GET {url}"))?;
     Ok(resp.body_mut().with_config().limit(32 * 1024 * 1024).read_json::<T>()?)
+}
+
+pub fn get_text(url: &str) -> Result<String> {
+    let mut resp = agent().get(url).call().with_context(|| format!("GET {url}"))?;
+    Ok(resp.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string()?)
 }
 
 /// Download `url` to `dest`, resuming a previous partial download (`dest.part`).

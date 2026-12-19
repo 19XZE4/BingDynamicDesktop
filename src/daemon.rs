@@ -37,6 +37,8 @@ pub struct Daemon {
     ready_update: Option<(String, PathBuf)>,
     /// "Check for new picture" is waiting for the worker: the newest day folder before it ran.
     check_pending: Option<Option<PathBuf>>,
+    /// The running job was stopped for a settings change and should start again straight away.
+    restart_after_stop: bool,
     /// Set when the background app should close (after an update, or the "quit" command).
     pub quit_requested: bool,
 }
@@ -69,6 +71,7 @@ impl Daemon {
                 + if update::test_url().is_some() { Duration::from_secs(5) } else { FIRST_UPDATE_CHECK },
             quit_requested: false,
             check_pending: None,
+            restart_after_stop: false,
         }
     }
 
@@ -139,6 +142,8 @@ impl Daemon {
                 || (self.cfg.ai_paused && !new.ai_paused);
             let pause_now = new.ai_paused && !self.cfg.ai_paused;
             let model_changed = new.model_tier != self.cfg.model_tier;
+            // A new picture source shouldn't wait for the old picture's set to finish.
+            let source_changed = new.source != self.cfg.source || new.custom_source != self.cfg.custom_source;
             let fit_changed = new.fit != self.cfg.fit;
             let lock_turned_on = new.lock_screen && !self.cfg.lock_screen;
             winsys::set_run_at_startup(new.run_at_startup);
@@ -150,8 +155,9 @@ impl Daemon {
                 self.last_lock_screen = None;
             }
             self.next_wallpaper_check = Instant::now();
-            if pause_now || (model_changed && self.busy()) {
-                // Stop the running job; a model change restarts it with the new model.
+            if pause_now || ((model_changed || source_changed) && self.busy()) {
+                self.restart_after_stop = !pause_now;
+                // Stop the running job; it restarts with the new model or picture source.
                 engine::kill_running();
             }
             if recheck {
@@ -302,6 +308,9 @@ impl Daemon {
             if w.is_finished() {
                 let ok = self.worker.take().unwrap().join().unwrap_or(false);
                 self.next_bing_check = now + if ok { BING_CHECK_EVERY } else { RETRY_AFTER_ERROR };
+                if std::mem::take(&mut self.restart_after_stop) {
+                    self.next_bing_check = now; // stopped for a new model or source: go again now
+                }
                 self.next_wallpaper_check = now;
                 if let Some(before) = self.check_pending.take() {
                     let after = bing::local_days().into_iter().next();
