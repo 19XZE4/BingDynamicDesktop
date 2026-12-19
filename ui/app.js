@@ -1011,4 +1011,19 @@ function Updates({ snap, cfg, setCfg, card, btnS, check, a }) {
   </section>`;
 }
 
+// This is an app window, not a web page: no browser right-click menu
+// (Back, Refresh, Save as, Print...) and no browser shortcuts. Text boxes
+// keep their menu so copy and paste still work.
+const isText = (t) => t && (t.tagName === 'INPUT' && !['checkbox', 'radio', 'range', 'button'].includes(t.type) || t.tagName === 'TEXTAREA' || t.isContentEditable);
+document.addEventListener('contextmenu', (e) => { if (!isText(e.target)) e.preventDefault(); });
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (k === 'f5' || k === 'f7' || k === 'browserback' || k === 'browserforward' || k === 'browserrefresh'
+    || (ctrl && ['r', 'p', 's', 'f', 'g', 'u', 'j', 'o', 'n', 't', 'h', '=', '+', '-', '0'].includes(k))
+    || (ctrl && e.shiftKey && ['i', 'c', 'r'].includes(k))
+    || (e.altKey && (k === 'arrowleft' || k === 'arrowright'))) e.preventDefault();
+}, true);
+// Zooming the page with Ctrl+wheel would break the fixed layout.
+window.addEventListener('wheel', (e) => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 render(html`<${App} />`, document.getElementById('app'));
