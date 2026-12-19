@@ -90,9 +90,20 @@ fn main() {
         return;
     }
     if has("--schedule") {
+        // Today's timeline as the wallpaper follows it (custom times and removals included).
         let cfg = config::Config::load();
-        for ev in solar::today(&cfg, chrono::Utc::now()) {
-            println!("{}  {}", ev.when.with_timezone(&chrono::Local).format("%H:%M"), ev.phase);
+        let b = solar::bounds(&cfg, chrono::Utc::now());
+        let hm = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+        if b[0] > 0 {
+            println!("00:00  {}", phases::PHASES[0].key);
+        }
+        for k in 0..10 {
+            if b[k + 1] > b[k] {
+                println!("{}  {}", hm(b[k]), phases::PHASES[k + 1].key);
+            }
+        }
+        if b[10] < 1440 {
+            println!("{}  {}", hm(b[10]), phases::PHASES[0].key);
         }
         return;
     }
