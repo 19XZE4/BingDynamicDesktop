@@ -1,6 +1,6 @@
 [package]
 name = "bing-dynamic-desktop"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Daily Bing wallpaper, re-lit by a local AI model for every time of day, switched by the sun."
 license = "MIT"
@@ -22,15 +22,17 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 hex = "0.4"
 dirs = "6"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-egui_extras = { version = "0.31", features = ["image", "file"] }
+tauri = { version = "2", features = [] }
+percent-encoding = "2"
 candle-core = "0.9"
 candle-nn = "0.9"
 candle-transformers = "0.9"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
 tray-icon = "0.20"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
