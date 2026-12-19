@@ -1,6 +1,12 @@
-//! Windows integration: wallpaper, start with Windows, single instance.
+//! Desktop integration: wallpaper, lock screen, start with the computer, single instance.
+//! Windows is handled here; Linux and macOS go to `desktop_linux` and `desktop_macos`.
 
 use std::path::Path;
+
+#[cfg(target_os = "linux")]
+use crate::desktop_linux as other_os;
+#[cfg(target_os = "macos")]
+use crate::desktop_macos as other_os;
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -51,9 +57,11 @@ pub fn set_wallpaper(image: &Path, fit: &str) -> bool {
         }
         ok != 0
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return other_os::set_wallpaper(image, fit);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        log::info!("(not Windows) would set wallpaper to {} ({fit})", image.display());
+        log::info!("(unsupported system) would set wallpaper to {} ({fit})", image.display());
         false
     }
 }
@@ -147,8 +155,10 @@ $a.Wait(-1) | Out-Null
             Err(e) => log::warn!("Couldn't start PowerShell for the lock screen: {e}"),
         }
     }
-    #[cfg(not(windows))]
-    log::info!("(not Windows) would set the lock screen to {}", image.display());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    other_os::set_lock_screen(image);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    log::info!("(unsupported system) would set the lock screen to {}", image.display());
 }
 
 /// True when a laptop is running on its battery.
@@ -159,7 +169,9 @@ pub fn on_battery() -> bool {
         let mut st: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
         unsafe { GetSystemPowerStatus(&mut st) != 0 && st.ACLineStatus == 0 }
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return other_os::on_battery();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     false
 }
 
@@ -181,8 +193,39 @@ pub fn set_run_at_startup(enabled: bool) {
             let _ = key.delete_value(RUN_VALUE);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    other_os::set_run_at_startup(enabled);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = enabled;
+}
+
+/// Keep a single-instance mutex handle, or close it again when another copy already holds the
+/// mutex (a leaked handle would keep the mutex alive after that copy quits).
+#[cfg(windows)]
+fn claim(handle: windows_sys::Win32::Foundation::HANDLE, exists: bool) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    if exists {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        return false;
+    }
+    true
+}
+
+/// Wait up to `secs` for `acquire` to succeed (used right after an update, while the old copy
+/// is still closing).
+pub fn acquire_waiting(acquire: fn() -> bool, secs: u64) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if acquire() {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
 }
 
 /// Returns false if another copy of the background app is already running.
@@ -194,10 +237,56 @@ pub fn acquire_single_instance() -> bool {
         let name = wide("Local\\BingDynamicDesktop.Background");
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         // The handle is deliberately kept open for the life of the process.
-        !(handle.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS)
+        claim(handle, unsafe { GetLastError() } == ERROR_ALREADY_EXISTS)
     }
     #[cfg(not(windows))]
-    true
+    lock_file("background.lock")
+}
+
+/// Single instance elsewhere: hold a lock on a file in the data folder for the life of the
+/// process (the system drops it when the process ends, even after a crash).
+#[cfg(not(windows))]
+fn lock_file(name: &str) -> bool {
+    crate::paths::ensure_dirs();
+    let path = crate::paths::data_dir().join(name);
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
+        return true; // can't make the file: don't stop the app over it
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            std::mem::forget(f); // keep the lock until the process exits
+            true
+        }
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(std::fs::TryLockError::Error(e)) => {
+            log::warn!("Couldn't lock {}: {e}", path.display());
+            true
+        }
+    }
+}
+
+/// True while the window is open (in another process). Used to hold off an automatic update
+/// until the window is closed.
+pub fn window_open() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::OpenMutexW;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let name = wide("Local\\BingDynamicDesktop.Window");
+        let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe { CloseHandle(handle) };
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let path = crate::paths::data_dir().join("window.lock");
+        let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) else { return false };
+        matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
 }
 
 /// Ask Windows for a folder (the Browse buttons). Uses the standard folder picker via
@@ -221,7 +310,9 @@ if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return other_os::pick_folder(start);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = start;
         None
@@ -251,10 +342,10 @@ pub fn acquire_window_instance() -> bool {
         use windows_sys::Win32::System::Threading::CreateMutexW;
         let name = wide("Local\\BingDynamicDesktop.Window");
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        !(handle.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS)
+        claim(handle, unsafe { GetLastError() } == ERROR_ALREADY_EXISTS)
     }
     #[cfg(not(windows))]
-    true
+    lock_file("window.lock")
 }
 
 /// Bring the already-open window to the front.
@@ -273,6 +364,18 @@ pub fn focus_existing_window() {
 pub fn open_folder(path: &Path) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    other_os::open_folder(path);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = path;
+}
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    other_os::open_url(url);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let _ = url;
 }

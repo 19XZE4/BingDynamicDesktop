@@ -4,9 +4,12 @@ import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.j
 
 const TAURI = window.__TAURI__;
 const invoke = TAURI ? TAURI.core.invoke : window.__BDD_MOCK__.invoke;
+// Pictures come through the app's img:// protocol. Quotes and brackets in a path are
+// percent-encoded too, so a folder like C:\Users\O'Brien can't break a CSS url('...').
 const imgUrl = (path, small, v) => {
   if (!path) return '';
-  const base = TAURI ? TAURI.core.convertFileSrc(path, 'img') : window.__BDD_MOCK__.url(path);
+  const base = (TAURI ? TAURI.core.convertFileSrc(path, 'img') : window.__BDD_MOCK__.url(path))
+    .replace(/['()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
   const q = [small ? 'w=480' : '', v ? `v=${v}` : ''].filter(Boolean).join('&');
   return q ? `${base}?${q}` : base;
 };
@@ -82,10 +85,28 @@ const parseTime = (s) => {
   if (h > 23 || mm > 59) return null;
   return h * 60 + mm;
 };
-function collapse(b, j) {
-  if (j === 0) { b[0] = 0; b[10] = 1440; return; }
-  const mid = Math.round((b[j - 1] + b[j]) / 2);
-  b[j - 1] = mid; b[j] = mid;
+// Close up the removed times of day, by the same rules as collapse_removed in src/solar.rs (keep
+// the two in step): a run of removed neighbours closes up as one, at its middle; a run that
+// includes midnight closes up at the ends of the day; if every time is removed, nothing changes.
+function collapseAll(b, removed) {
+  const gone = PH.map((_, j) => removed.includes(j));
+  if (gone.every(Boolean) || !gone.some(Boolean)) return b;
+  if (gone[0]) {
+    b[0] = 0; b[10] = 1440;
+    for (let j = 1; j <= 10 && gone[j]; j++) b[j] = 0;
+    for (let j = 10; j >= 1 && gone[j]; j--) b[j - 1] = 1440;
+  }
+  for (let s = 1; s <= 10; s++) {
+    if (!gone[s]) continue;
+    let e = s;
+    while (e < 10 && gone[e + 1]) e++;
+    if (!(gone[0] && (s === 1 || e === 10))) {
+      const mid = Math.floor((b[s - 1] + b[e]) / 2); // integer maths, as in Rust
+      for (let k = s - 1; k <= e; k++) b[k] = mid;
+    }
+    s = e;
+  }
+  return b;
 }
 const widthOf = (b, j) => (j === 0 ? b[0] + (1440 - b[10]) : b[j] - b[j - 1]);
 const centerOf = (b, j) => (j === 0 ? (b[0] >= 1440 - b[10] ? b[0] / 2 : (b[10] + 1440) / 2) : (b[j - 1] + b[j]) / 2);
@@ -135,16 +156,26 @@ const COUNTRIES = [['US', 'United States'], ['CA', 'Canada'], ['GB', 'United Kin
 // ---------------------------------------------------------------------------------------------
 const Icon = ({ d, size = 18, sw = 1.8, style = '' }) => html`<svg width=${size} height=${size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=${sw} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style=${style}><path d=${d}></path></svg>`;
 
+// A settings change still waiting to be saved; the close button saves it first.
+const pendingSave = { flush: () => Promise.resolve() };
+
 function WindowButtons({ fg }) {
   const w = win();
+  const close = async () => {
+    // Commit a half-typed field (its blur handler saves it), then save before closing.
+    const el = document.activeElement;
+    if (el && el !== document.body && el.blur) el.blur();
+    try { await Promise.race([pendingSave.flush(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) { console.error(e); }
+    if (w) w.close();
+  };
   return html`<div role="group" aria-label="Window" style="position: absolute; z-index: 30; top: 0; right: 0; display: flex; color: ${fg}">
     <button class="wc" aria-label="Minimize" title="Minimize" onClick=${() => w && w.minimize()} style="color: ${fg}"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" stroke-width="1"></path></svg></button>
     <button class="wc" aria-label="Maximize" title="Maximize" onClick=${() => w && w.toggleMaximize()} style="color: ${fg}"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" stroke-width="1" rx="1"></rect></svg></button>
-    <button class="wc x" aria-label="Close" title="Close" onClick=${() => w && w.close()} style="color: ${fg}"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1"></path></svg></button>
+    <button class="wc x" aria-label="Close" title="Close" onClick=${close} style="color: ${fg}"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1"></path></svg></button>
   </div>`;
 }
 // Empty top strip you can drag the window by (double-click maximises).
-const DragStrip = () => html`<div data-tauri-drag-region style="position: absolute; z-index: 6; left: 0; right: 140px; top: 0; height: 30px"></div>`;
+const DragStrip = ({ h = 30 }) => html`<div data-tauri-drag-region style="position: absolute; z-index: 6; left: 0; right: 140px; top: 0; height: ${h}px"></div>`;
 
 // ---------------------------------------------------------------------------------------------
 // The app
@@ -155,31 +186,49 @@ function App() {
   const [page, setPage] = useState('overview');
   const dirty = useRef(0);
   const saveTimer = useRef(null);
+  const saving = useRef(Promise.resolve());
+  const seq = useRef(0);
   const cfgRef = useRef(null);
   cfgRef.current = cfg;
 
+  // Fresh data about once a second. The next request waits for the last answer, and an answer
+  // that comes back after a newer request was sent is dropped.
   const poll = async () => {
+    const mine = ++seq.current;
     try {
       const s = await invoke('snapshot');
+      if (mine !== seq.current) return;
       setSnap(s);
       if (!dirty.current) setCfgState(s.cfg);
     } catch (e) { console.error(e); }
   };
-  useEffect(() => { poll(); const t = setInterval(poll, 1000); return () => clearInterval(t); }, []);
+  useEffect(() => {
+    let alive = true;
+    let timer = null;
+    const loop = async () => { await poll(); if (alive) timer = setTimeout(loop, 1000); };
+    loop();
+    return () => { alive = false; clearTimeout(timer); };
+  }, []);
 
   // Change settings: shown at once, saved a moment later (the background app picks them up).
+  const saveNow = () => {
+    clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    const mine = dirty.current;
+    saving.current = Promise.resolve(invoke('save_config', { cfg: cfgRef.current }))
+      .catch((e) => console.error(e))
+      .then(() => { if (dirty.current === mine) { dirty.current = 0; poll(); } });
+    return saving.current;
+  };
   const setCfg = (patch) => {
     const next = { ...cfgRef.current, ...(typeof patch === 'function' ? patch(cfgRef.current) : patch) };
     cfgRef.current = next;
     setCfgState(next);
     dirty.current += 1;
     clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(async () => {
-      const mine = dirty.current;
-      try { await invoke('save_config', { cfg: cfgRef.current }); } catch (e) { console.error(e); }
-      if (dirty.current === mine) { dirty.current = 0; poll(); }
-    }, 300);
+    saveTimer.current = setTimeout(saveNow, 300);
   };
+  pendingSave.flush = () => (saveTimer.current ? saveNow() : saving.current);
 
   // The thin window border is only drawn while the window isn't maximised.
   const [maxed, setMaxed] = useState(false);
@@ -208,7 +257,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
     if (!held) return {};
     for (let d = 0; d < snap.days.length; d++) {
       const j = snap.days[d].images.indexOf(held);
-      if (j >= 0) return { day: d, viewMin: j === phaseAt(snap.bounds, snap.now_min) && d === 0 ? undefined : centerOf(snap.bounds, j) };
+      if (j >= 0) return { dayKey: d > 0 ? snap.days[d].folder : undefined, viewMin: j === phaseAt(snap.bounds, snap.now_min) && d === 0 ? undefined : centerOf(snap.bounds, j) };
     }
     return {};
   });
@@ -229,8 +278,10 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const c12 = !!cfg.clock_12h;
   const T = (s) => (c12 ? to12(s) : s);
   const removed = cfg.removed || [];
+  const liveList = PH.map((_, j) => j).filter((j) => !removed.includes(j));
+  const canRemove = liveList.length > 1; // one time of day always stays
   const sunRaw = snap.sun_raw;
-  const sunB = (() => { const b = sunRaw.slice(); for (const j of removed) collapse(b, j); return b; })();
+  const sunB = collapseAll(sunRaw.slice(), removed);
   const b = st.b ?? snap.bounds;
   const editing = !!st.editing;
   const nowM = snap.now_min;
@@ -241,7 +292,9 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const p = PH[idx];
   const a = accOf(p.key);
   const days = snap.days;
-  const dayI = Math.min(st.day ?? 0, Math.max(0, days.length - 1));
+  // The picked day is kept by its folder, so it stays picked when a new day arrives.
+  const dayI = Math.max(0, st.dayKey ? days.findIndex((d) => d.folder === st.dayKey) : 0);
+  const pickDay = (i) => ({ dayKey: i > 0 && days[i] ? days[i].folder : undefined });
   const day = days[dayI];
   const live = st.viewMin == null && dayI === 0;
   const stops = skyStops(p);
@@ -249,7 +302,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
 
   // Save the timeline: keep following the sun when it matches the sun.
   const saveTimes = (nb, rem = removed) => {
-    const sb = sunRaw.slice(); for (const j of rem) collapse(sb, j);
+    const sb = collapseAll(sunRaw.slice(), rem);
     setCfg({ custom_times: sameB(nb, sb) ? [] : nb.map((x) => Math.round(x)), removed: rem });
   };
 
@@ -301,7 +354,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       iconOp: under ? 'opacity:0;transform:scale(0.35) translateY(6px)' : `opacity:${px > 34 ? 1 : 0}`,
       pulseAnim: pulse && pulse.i === si ? `animation: ${pulse.n % 2 ? 'segPulseA' : 'segPulseB'} 0.7s ease-out forwards` : '',
       pick: () => { if (editing) return; set({ viewMin: s.i === autoIdx && !s.tail ? null : (s.s + s.e) / 2, pulse: { i: si, n: (pulse ? pulse.n : 0) + 1 } }); },
-      ctx: (ev) => { ev.preventDefault(); if (s.e - s.s > 0) set({ trash: s.i, active: null, pinned: false }); },
+      ctx: (ev) => { ev.preventDefault(); if (s.e - s.s > 0 && canRemove) set({ trash: s.i, active: null, pinned: false }); },
       zone: `left:${l}%;width:${w}%`,
     };
   });
@@ -313,7 +366,10 @@ function Overview({ snap, cfg, setCfg, setPage }) {
     while (hi <= 9 && removed.includes(hi + 1)) hi += 1;
     return [lo, hi];
   };
-  const hidden = (k) => (k >= 1 && removed.includes(k)) || (removed.includes(0) && (k === 0 || k === 10));
+  // No handle for an edge inside a removed run, or one pinned to 00:00/24:00 because midnight
+  // (and the times next to it) are removed.
+  const pinnedToEnd = (k) => { for (let j = k + 1; j <= 10; j++) if (!removed.includes(j)) return false; return true; };
+  const hidden = (k) => (k >= 1 && removed.includes(k)) || (removed.includes(0) && (k === 0 || pinnedToEnd(k)));
   const nextName = (k) => { let j = BOUND_PHASE(k); while (removed.includes(j) && j !== k) j = (j + 1) % 11; return PH[j].label; };
   const squeezedNear = (nb, k) => [k, (k + 1) % 11].find((j) => !removed.includes(j) && widthOf(nb, j) < 12);
   const active = st.active;
@@ -323,7 +379,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   }));
   const sq = st.drag === 'edge' && active != null ? squeezedNear(b, active) : null;
   const trash = sq != null ? sq : st.trash;
-  const showTrash = editing && trash != null;
+  const showTrash = editing && trash != null && canRemove && !removed.includes(trash);
 
   const minuteAt = (e) => {
     const r = barRef.current.getBoundingClientRect();
@@ -356,16 +412,25 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   useEffect(() => { if (!st.drag && st.b && sameB(st.b, snap.bounds)) set({ b: undefined }); }, [snap.bounds.join(','), st.drag]);
 
   const removeTime = (j) => {
-    const nb = b.slice(); collapse(nb, j);
-    saveTimes(nb, [...removed, j]);
+    if (removed.includes(j) || !canRemove) return;
+    const rem = [...removed, j];
+    // While the timeline follows the sun, close up from the sun's own times so it still does.
+    const nb = collapseAll((sameB(b, sunB) ? sunRaw : b).slice(), rem);
+    saveTimes(nb, rem);
     set({ b: nb, trash: null, active: null, pinned: false, viewMin: null, bump: (st.bump || 0) + 1 });
   };
   const restoreSome = (list) => {
-    const nb = b.slice();
-    for (const j of list) { if (j === 0) { nb[0] = sunRaw[0]; nb[10] = sunRaw[10]; } else { nb[j - 1] = sunRaw[j - 1]; nb[j] = sunRaw[j]; } }
     const left = removed.filter((j) => !list.includes(j));
-    for (let k = 1; k <= 10; k++) if (nb[k] < nb[k - 1] + 5 && !left.includes(k)) nb[k] = Math.min(1440, nb[k - 1] + 5);
-    for (const j of left) collapse(nb, j);
+    let nb;
+    if (sameB(b, sunB)) nb = collapseAll(sunRaw.slice(), left);
+    else {
+      nb = b.slice();
+      for (const j of list) { if (j === 0) { nb[0] = sunRaw[0]; nb[10] = sunRaw[10]; } else { nb[j - 1] = sunRaw[j - 1]; nb[j] = sunRaw[j]; } }
+      for (let k = 1; k <= 10; k++) nb[k] = Math.min(1440, Math.max(nb[k], nb[k - 1]));
+      for (let k = 1; k <= 10; k++) if (nb[k] < nb[k - 1] + 5 && !left.includes(k)) nb[k] = Math.min(1440, nb[k - 1] + 5);
+      for (let k = 1; k <= 10; k++) nb[k] = Math.max(nb[k], nb[k - 1]);
+      collapseAll(nb, left);
+    }
     saveTimes(nb, left);
     set({ b: nb, trash: null, bump: (st.bump || 0) + 1 });
   };
@@ -392,7 +457,6 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const pinned = !!st.pinned && st.drag !== 'edge';
 
   // ---- arrows skip removed times ----
-  const liveList = PH.map((_, j) => j).filter((j) => !removed.includes(j));
   const step = (d) => { const pos = Math.max(0, liveList.indexOf(idx)); const j = liveList[(pos + d + liveList.length) % liveList.length]; set({ viewMin: j === autoIdx ? null : centerOf(b, j) }); };
 
   const keyRef = useRef(null);
@@ -404,15 +468,18 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       if (st.trash != null || st.pinned) set({ trash: null, pinned: false, active: null });
       else if (editing) set({ editing: false, active: null });
       else if (st.top) set({ top: false });
-      else set({ viewMin: null, day: 0 });
+      else set({ viewMin: null, dayKey: undefined });
     }
   };
   useEffect(() => { const f = (e) => keyRef.current(e); window.addEventListener('keydown', f); return () => window.removeEventListener('keydown', f); }, []);
 
   // ---- the scrubber's name tag fades a moment after it stops ----
+  // (While live it's tied to "live", not the clock, so it doesn't pop up as the time moves on.)
   const pm = pill.current;
-  if (pm.at == null) pm.at = selMin;
-  if (Math.abs(pm.at - selMin) > 0.5 || st.drag === 'sel') { pm.at = selMin; pm.n += 1; }
+  const pillAt = st.viewMin ?? 'live';
+  if (pm.at === null) pm.at = pillAt;
+  const pillMoved = pillAt === 'live' || pm.at === 'live' ? pillAt !== pm.at : Math.abs(pm.at - pillAt) > 0.5;
+  if (pillMoved || st.drag === 'sel') { pm.at = pillAt; pm.n += 1; }
   const pillAnim = st.drag === 'sel' ? 'opacity: 1; animation: none' : `animation: ${pm.n % 2 ? 'pillFadeA' : 'pillFadeB'} 1.15s ease forwards`;
   const grow = 'transform 0.22s cubic-bezier(0.3, 0.7, 0.2, 1.4), box-shadow 0.25s ease';
   const selAnim = st.drag === 'sel' ? `transition: ${grow}` : `transition: left 0.45s cubic-bezier(0.3, 0.7, 0.2, 1), ${grow}`;
@@ -463,9 +530,9 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   return html`
   <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: Inter, system-ui, sans-serif">
     <div style="position: absolute; inset: 0; background: ${p.sky}; transition: background 1.1s"></div>
-    ${fl.layers.map((l) => html`<div key=${l.n} class=${'layer' + (l.loaded ? ' on' : '')} style="z-index: ${l.n}; background-image: url('${l.url}')">
+    <div class="layers">${fl.layers.map((l, i) => html`<div key=${l.n} class=${'layer' + (l.loaded ? ' on' : '')} style="z-index: ${i + 1}; background-image: url('${l.url}')">
       <img src=${l.url} alt="" style="display:none" onLoad=${() => { if (!l.loaded) { l.loaded = true; force((x) => x + 1); } }} />
-    </div>`)}
+    </div>`)}</div>
     ${!day ? html`<div style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 15px; color: rgba(255,255,255,0.8); text-shadow: 0 1px 4px rgba(0,0,0,0.6)">No picture yet. Today's picture downloads as soon as the background app is running.</div>` : null}
     <div style="position: absolute; inset: 0; z-index: 50; pointer-events: none">
       <div style="position: absolute; inset: 0; background: radial-gradient(ellipse 75% 70% at 50% 45%, rgba(0,0,0,0) 55%, rgba(0,0,0,0.38) 100%)"></div>
@@ -481,7 +548,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       </div>
       <div style="font-size: 44px; font-weight: 700; line-height: 1.1; margin-top: 6px">${p.label}</div>
       <div style="font-size: 15px; color: #ffffff; margin-top: 4px">${T(`${hhmm(starts[idx])} – ${hhmm(rangeEnd)}`)}</div>
-      ${dayI !== 0 ? html`<button onClick=${() => set({ day: 0 })} style="margin-top: 10px; padding: 7px 14px; min-height: 34px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(10,12,18,0.55); backdrop-filter: blur(8px); color: #ffffff; font: 600 13px Inter, sans-serif; cursor: pointer; text-shadow: none">Back to today's image</button>` : null}
+      ${dayI !== 0 ? html`<button onClick=${() => set({ dayKey: undefined })} style="margin-top: 10px; padding: 7px 14px; min-height: 34px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(10,12,18,0.55); backdrop-filter: blur(8px); color: #ffffff; font: 600 13px Inter, sans-serif; cursor: pointer; text-shadow: none">Back to today's image</button>` : null}
     </div>
     <div class="hz" style="position: absolute; left: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; padding-left: 24px; box-sizing: border-box"><button class="arr" aria-label="Previous wallpaper" onClick=${() => step(-1)} style="width: 60px; height: 60px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; cursor: pointer; display: flex; align-items: center; justify-content: center"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></button></div>
     <div class="hz" style="position: absolute; right: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; justify-content: flex-end; padding-right: 24px; box-sizing: border-box"><button class="arr" aria-label="Next wallpaper" onClick=${() => step(1)} style="width: 60px; height: 60px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; cursor: pointer; display: flex; align-items: center; justify-content: center"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg></button></div>
@@ -494,7 +561,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
         <div style="display: flex; gap: 8px; align-items: center">
           ${live
             ? html`<div style="display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px; background: rgba(10,12,18,0.6); backdrop-filter: blur(8px); font-size: 13px; font-weight: 500"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5ad38a"></span>Live · following the sun</div>`
-            : html`<button onClick=${() => set({ viewMin: null, day: 0 })} style="display: flex; align-items: center; gap: 8px; padding: 7px 16px; min-height: 34px; border-radius: 999px; border: 0; background: ${a.acc}; color: ${a.text}; font: 600 13px Inter, sans-serif; cursor: pointer"><${Icon} d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4" size="14" sw="2.4" />Back to live time</button>`}
+            : html`<button onClick=${() => set({ viewMin: null, dayKey: undefined })} style="display: flex; align-items: center; gap: 8px; padding: 7px 16px; min-height: 34px; border-radius: 999px; border: 0; background: ${a.acc}; color: ${a.text}; font: 600 13px Inter, sans-serif; cursor: pointer"><${Icon} d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4" size="14" sw="2.4" />Back to live time</button>`}
           ${edited ? html`<button onClick=${() => { setCfg({ custom_times: [] }); set({ b: sunB, active: null, pinned: false, trash: null }); }} style="display: flex; align-items: center; gap: 8px; padding: 7px 16px; min-height: 34px; border-radius: 999px; border: 0; background: #3cc4b4; color: #06231f; font: 600 13px Inter, sans-serif; cursor: pointer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path></svg>Match the sun again</button>` : null}
           ${editing && removed.length ? html`<div class="rst" style="position: relative">
             <div class="rlist" role="menu" aria-label="Restore one time of day">
@@ -569,11 +636,11 @@ function Overview({ snap, cfg, setCfg, setPage }) {
 
     <div style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); backdrop-filter: blur(18px) saturate(1.2); border-bottom: 1px solid rgba(255,255,255,0.22); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transition: transform 0.35s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateY(${topOpen ? '0' : '-100%'})">
       <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: 12px; color: #d5dae6"><span><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style="margin-right: 150px">Kept for ${cfg.keep_days} days (change in Settings)</span></div>
-      ${dayI > 0 ? html`<button class="jump" onClick=${() => set({ day: 0 })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; padding: 4px 12px; min-height: 26px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(255,255,255,0.16); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
-      <button aria-label="Older wallpaper" onClick=${() => set({ day: Math.min(n - 1, dayI + 1) })} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; left: 20px; ${dayI < n - 1 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
-      <button aria-label="Newer wallpaper" onClick=${() => set({ day: Math.max(0, dayI - 1) })} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; right: 20px; ${dayI > 0 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M9 5l7 7-7 7" size="22" sw="2.2" /></button>
+      ${dayI > 0 ? html`<button class="jump" onClick=${() => set({ dayKey: undefined })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; padding: 4px 12px; min-height: 26px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(255,255,255,0.16); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
+      <button aria-label="Older wallpaper" onClick=${() => set(pickDay(Math.min(n - 1, dayI + 1)))} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; left: 20px; ${dayI < n - 1 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
+      <button aria-label="Newer wallpaper" onClick=${() => set(pickDay(dayI - 1))} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; right: 20px; ${dayI > 0 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M9 5l7 7-7 7" size="22" sw="2.2" /></button>
       <div style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripW / 2 - ITEM_W / 2 - activeJ * PITCH}px)">
-        ${strip.map((d) => html`<button key=${d.i} onClick=${() => set({ day: d.i })} aria-label=${`Use ${d.date} image, ${d.title}`} style="position: absolute; top: 18px; width: 156px; padding: 0; border: 0; background: transparent; color: #ffffff; cursor: pointer; text-align: center; font-family: inherit; transform-origin: 50% 40%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.5s; ${d.place}">
+        ${strip.map((d) => html`<button key=${d.i} onClick=${() => set(pickDay(d.i))} aria-label=${`Use ${d.date} image, ${d.title}`} style="position: absolute; top: 18px; width: 156px; padding: 0; border: 0; background: transparent; color: #ffffff; cursor: pointer; text-align: center; font-family: inherit; transform-origin: 50% 40%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.5s; ${d.place}">
             <div style="position: relative; height: 88px; border-radius: 10px; overflow: hidden; box-shadow: 0 8px 20px rgba(0,0,0,0.5); background: ${p.sky} center/cover"><div style="position: absolute; inset: 0; background: url('${d.url}') center/cover"></div></div>
             <div style="margin-top: 5px; font-size: 12px; font-weight: 600; transition: opacity 0.5s; ${d.cap}">${d.name}</div>
             <div style="font-size: 10px; color: #c9d0de; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity 0.5s; ${d.cap}">${d.title}</div>
@@ -594,6 +661,16 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   const [zipMsg, setZipMsg] = useState('');
   const [testMsg, setTestMsg] = useState('');
   const [runAtText, setRunAtText] = useState(null);
+  // What's being typed in the source box and the "Keep for" box. Kept apart from the settings
+  // (the once-a-second refresh would wipe it) and saved on Enter or when the box loses focus.
+  // The refs let the button handlers see the latest text.
+  const [custDraft, setCustDraftState] = useState(null);
+  const [daysDraft, setDaysDraftState] = useState(null);
+  const custRef = useRef(null);
+  const daysRef = useRef(null);
+  const setCustDraft = (v) => { custRef.current = v; setCustDraftState(v); };
+  const setDaysDraft = (v) => { daysRef.current = v; setDaysDraftState(v); };
+  const commitCust = () => { const v = custRef.current; if (v == null) return; setCustDraft(null); setCfg({ custom_source: v.trim() }); };
   const c12 = !!cfg.clock_12h;
   const T = (s) => (c12 ? to12(s) : s);
   const removed = cfg.removed || [];
@@ -699,6 +776,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
 
   const days = cfg.keep_days || 7;
   const setDays = (nn) => setCfg({ keep_days: Math.max(1, Math.min(365, nn)) });
+  const commitDays = () => { const v = daysRef.current; if (v == null) return; setDaysDraft(null); const nn = parseInt(v, 10); if (!isNaN(nn)) setDays(nn); };
+  const stepDays = (d) => { commitDays(); setCfg((c) => ({ keep_days: Math.max(1, Math.min(365, (c.keep_days || 7) + d)) })); };
   const inputS = 'padding: 8px 10px; border-radius: 8px; border: 1px solid var(--inputB); background: var(--input); color: var(--fg); font: 400 13px Inter, sans-serif';
   const btnS = 'padding: 8px 14px; min-height: 36px; border-radius: 8px; border: 1px solid var(--inputB); background: var(--input); color: var(--fg); font: 500 13px Inter, sans-serif; cursor: pointer';
   const smallBtn = btnS + '; min-height: 30px; padding: 5px 10px; font-size: 12px';
@@ -709,8 +788,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   return html`
   <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: Inter, system-ui, sans-serif">
   <div style="position: absolute; inset: 0; color: var(--fg); transition: background 0.8s; ${vars}; background: linear-gradient(165deg, ${s[0]} 0%, ${s[1]} 55%, ${s[2]} 100%)">
-  <${DragStrip} />
-  <div class="scroller" style="position: absolute; inset: 0; padding: 26px 32px 30px 40px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto; overflow-x: hidden">
+  <${DragStrip} h=${22} />
+  <div class="scroller" style="position: absolute; top: 22px; left: 0; right: 0; bottom: 0; padding: 4px 32px 30px 40px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto; overflow-x: hidden">
     <header style="display: flex; align-items: center; gap: 18px; position: relative; z-index: 7">
       <a href="#" onClick=${(e) => { e.preventDefault(); setPage('overview'); }} style="display: flex; align-items: center; gap: 6px; font-size: 14px; text-decoration: none; color: var(--link)"><${Icon} d="M15 5l-7 7 7 7" size="16" sw="2.2" />Overview</a>
       <h1 style="margin: 0; font-size: 26px">Settings</h1>
@@ -778,7 +857,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
           ${SOURCES.map((o) => html`<button key=${o.id} role="radio" aria-checked=${cfg.source === o.id} onClick=${() => setCfg({ source: o.id })} class="sq" style="text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid; color: var(--fg); cursor: pointer; font: 400 13px Inter, sans-serif; ${cfg.source === o.id ? 'border-color: var(--inputB); background: var(--input); box-shadow: 0 4px 14px rgba(0,0,0,0.1)' : 'border-color: var(--line); background: transparent'}"><strong style="font-size: 14px">${o.name}</strong><br /><span style="font-size: 12px; color: var(--fg2)">${o.sub}</span></button>`)}
         </div>
         ${cfg.source === 'custom' ? html`
-          <div style="display: flex; gap: 8px; align-items: center"><label for="cust" style="font-size: 13px; white-space: nowrap">Address or folder</label><input id="cust" value=${cfg.custom_source} onChange=${(e) => setCfg({ custom_source: e.target.value.trim() })} placeholder=${snap.os === 'windows' ? 'https://example.com/daily.json  or  D:\\Pictures\\Daily' : 'https://example.com/daily.json  or  ~/Pictures/Daily'} style="${inputS}; flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: cfg.custom_source }); if (f) setCfg({ custom_source: f }); }} style=${btnS}>Browse…</button><button onClick=${async () => { setTestMsg('Testing…'); await new Promise((r) => setTimeout(r, 400)); setTestMsg(await invoke('test_source')); }} style=${btnS}>Test it</button></div>
+          <div style="display: flex; gap: 8px; align-items: center"><label for="cust" style="font-size: 13px; white-space: nowrap">Address or folder</label><input id="cust" value=${custDraft ?? cfg.custom_source} onInput=${(e) => setCustDraft(e.target.value)} onBlur=${commitCust} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitCust(); } }} placeholder=${snap.os === 'windows' ? 'https://example.com/daily.json  or  D:\\Pictures\\Daily' : 'https://example.com/daily.json  or  ~/Pictures/Daily'} style="${inputS}; flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: custRef.current ?? cfg.custom_source }); if (f) { setCustDraft(null); setCfg({ custom_source: f }); } }} style=${btnS}>Browse…</button><button onClick=${async () => { commitCust(); setTestMsg('Testing…'); await pendingSave.flush(); setTestMsg(await invoke('test_source')); }} style=${btnS}>Test it</button></div>
           <div style="font-size: 12px; color: var(--fg2)">${testMsg || 'Works with a direct link to a picture that changes daily, an RSS or JSON feed, or a folder (a different picture is picked each day).'}</div>` : null}
         <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.source_fallback} onChange=${(e) => setCfg({ source_fallback: e.target.checked })} style=${check} />If it has nothing new today, use the next source in this list</label>
       </section>
@@ -790,8 +869,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
           <div style="display: flex; align-items: center; gap: 10px; font-size: 14px">
             <label for="days">Keep for</label>
             <div style="display: flex; align-items: stretch; border-radius: 8px; overflow: hidden; border: 1px solid var(--inputB)">
-              <input id="days" type="text" inputmode="numeric" value=${days} onChange=${(e) => { const nn = parseInt(e.target.value, 10); if (!isNaN(nn)) setDays(nn); }} onKeyDown=${(e) => { if (e.key === 'ArrowUp') { e.preventDefault(); setDays(days + 1); } if (e.key === 'ArrowDown') { e.preventDefault(); setDays(days - 1); } }} style="width: 44px; padding: 7px 8px; border: 0; background: var(--input); color: var(--fg); font: 700 14px Inter, sans-serif; text-align: right" />
-              <div style="display: flex; flex-direction: column; gap: 1px; background: var(--inputB)"><button aria-label="One more day" onClick=${() => setDays(days + 1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▲</button><button aria-label="One less day" onClick=${() => setDays(days - 1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▼</button></div>
+              <input id="days" type="text" inputmode="numeric" value=${daysDraft ?? days} onInput=${(e) => setDaysDraft(e.target.value)} onBlur=${commitDays} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitDays(); } if (e.key === 'ArrowUp') { e.preventDefault(); stepDays(1); } if (e.key === 'ArrowDown') { e.preventDefault(); stepDays(-1); } }} style="width: 44px; padding: 7px 8px; border: 0; background: var(--input); color: var(--fg); font: 700 14px Inter, sans-serif; text-align: right" />
+              <div style="display: flex; flex-direction: column; gap: 1px; background: var(--inputB)"><button aria-label="One more day" onClick=${() => stepDays(1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▲</button><button aria-label="One less day" onClick=${() => stepDays(-1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▼</button></div>
             </div>
             <span>${days === 1 ? 'day' : 'days'}</span><span style="font-size: 12px; color: var(--fg2)">About ${Math.round(days * liveCount * 0.9)} MB</span>
           </div>
@@ -807,6 +886,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.run_at_startup} onChange=${(e) => setCfg({ run_at_startup: e.target.checked })} style=${check} />Start with ${osName}</label>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.plugged_in_only} onChange=${(e) => setCfg({ plugged_in_only: e.target.checked })} style=${check} />Only run the AI while plugged in</label>
         </section>
+        <${Updates} snap=${snap} cfg=${cfg} setCfg=${setCfg} card=${card} btnS=${btnS} check=${check} a=${a} />
         <section style=${card}>
           <h2 style="margin: 0; font-size: 15px; font-weight: 700">Location</h2>
           <div style="font-size: 12px; color: var(--fg2); margin-top: -6px">Used to work out sunrise and sunset. To move or skip a time of day, use edit mode on the overview.</div>
@@ -819,6 +899,39 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   <${WindowButtons} fg="var(--fg)" />
   </div>
   </div>`;
+}
+
+// Check for updates: looks at the app's GitHub releases, downloads a newer version, installs
+// it and restarts into it.
+function Updates({ snap, cfg, setCfg, card, btnS, check, a }) {
+  const u = snap.update || {};
+  const stage = u.stage || '';
+  const busy = ['checking', 'downloading', 'installing', 'restarting'].includes(stage);
+  // The background app has already downloaded a new version and installs it once the window
+  // is closed; the button installs it right away instead.
+  const ready = (stage === '' || stage === 'current') && snap.status?.update_ready ? snap.status.update_ready : '';
+  const line = ready ? `Version ${ready} is downloaded. It installs when you close this window.` : {
+    '': `You have version ${snap.version}.`,
+    checking: 'Checking GitHub for a new version…',
+    current: `You're up to date (version ${snap.version}).`,
+    downloading: `Downloading version ${u.version}${u.text ? ` · ${u.text}` : ''}`,
+    installing: `Installing version ${u.version}…`,
+    restarting: `Restarting into version ${u.version}…`,
+    error: u.text || 'Something went wrong.',
+  }[stage] ?? '';
+  return html`<section style=${card}>
+    <h2 style="margin: 0; font-size: 15px; font-weight: 700">Updates</h2>
+    <div style="display: flex; gap: 12px; align-items: center">
+      <div style="flex: 1; min-width: 0">
+        <div style="font-size: 13px; color: ${stage === 'error' ? 'var(--fg)' : 'var(--fg2)'}">${line}${stage === 'downloading' && u.url ? html` · <a href="#" onClick=${(e) => { e.preventDefault(); invoke('open_url', { url: u.url }); }} style="color: var(--link)">what's new</a>` : null}</div>
+        ${stage === 'downloading' || stage === 'installing' ? html`<div style="margin-top: 6px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden"><div style="height: 100%; border-radius: 3px; background: linear-gradient(90deg, ${a.acc}, ${a.ring}); box-shadow: 0 0 8px ${a.glow}; transition: width 0.4s linear; width: ${Math.round((u.progress || 0) * 100)}%"></div></div>` : null}
+      </div>
+      ${stage === 'downloading'
+        ? html`<button onClick=${() => invoke('update_cancel')} style=${btnS}>Cancel</button>`
+        : html`<button disabled=${busy} onClick=${() => invoke('update_start')} style="${btnS}; white-space: nowrap; ${busy ? 'opacity: 0.6; cursor: default' : ''}">${ready ? 'Restart and update now' : 'Check for updates'}</button>`}
+    </div>
+    <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.auto_update} onChange=${(e) => setCfg({ auto_update: e.target.checked })} style=${check} />Install updates automatically</label>
+  </section>`;
 }
 
 render(html`<${App} />`, document.getElementById('app'));

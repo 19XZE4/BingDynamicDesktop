@@ -10,11 +10,16 @@
 //!   bing-dynamic-desktop --settings    open the window (overview and settings)
 //!   bing-dynamic-desktop --once        run today's download + generation, then exit
 //!   bing-dynamic-desktop --schedule    print today's schedule, then exit
+//!   bing-dynamic-desktop --version     print the version, then exit
 
 mod bing;
 mod classify;
 mod config;
 mod daemon;
+#[cfg(target_os = "linux")]
+mod desktop_linux;
+#[cfg(target_os = "macos")]
+mod desktop_macos;
 mod engine;
 mod geocode;
 mod grade;
@@ -28,6 +33,9 @@ mod sources;
 mod status;
 #[cfg(windows)]
 mod tray;
+#[cfg(target_os = "linux")]
+mod tray_linux;
+mod update;
 mod window;
 mod winsys;
 
@@ -50,12 +58,32 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
 
+    if has("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     if has("--settings") {
         init_logging("settings.log");
-        if !winsys::acquire_window_instance() {
+        let got = if has("--wait-instance") {
+            winsys::acquire_waiting(winsys::acquire_window_instance, 20)
+        } else {
+            winsys::acquire_window_instance()
+        };
+        if !got {
             winsys::focus_existing_window();
             return;
         }
+        // A crash while the window starts up can leave the process hanging (and holding the
+        // window's single-instance lock): log it and exit instead.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            log::error!("Window crashed: {info}");
+            if std::thread::current().name() == Some("main") {
+                std::process::exit(1);
+            }
+            default_hook(info);
+        }));
         if let Err(e) = window::run() {
             log::error!("Window failed: {e}");
         }
@@ -89,22 +117,34 @@ fn main() {
         return;
     }
 
-    if !winsys::acquire_single_instance() {
+    let got = if has("--wait-instance") {
+        winsys::acquire_waiting(winsys::acquire_single_instance, 30)
+    } else {
+        winsys::acquire_single_instance()
+    };
+    if !got {
         if !has("--background") {
             daemon::open_settings();
         }
         return;
     }
     log::info!("Starting Bing Dynamic Desktop {}", env!("CARGO_PKG_VERSION"));
+    update::cleanup();
     let d = daemon::Daemon::new();
     #[cfg(windows)]
     tray::run(d);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    tray_linux::run(d);
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
-        // Development on other systems: no tray, just keep ticking.
+        // No tray icon here yet: just keep ticking.
         let mut d = d;
         loop {
             d.tick();
+            if d.quit_requested {
+                engine::kill_running();
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
