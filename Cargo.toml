@@ -1,6 +1,6 @@
 [package]
 name = "bing-dynamic-desktop"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Daily Bing wallpaper, re-lit by a local AI model for every time of day, switched by the sun."
 license = "MIT"
@@ -30,6 +30,7 @@ candle-transformers = "0.9"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 tray-icon = "0.20"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
@@ -39,6 +40,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Power",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Controls",
 ] }
 
 [profile.release]

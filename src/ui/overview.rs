@@ -310,6 +310,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         draw::vgradient(&painter, full, top, bottom);
     }
 
+    // ---- a subtle vignette round the picture ---------------------------------------------
+    {
+        let inner = full.shrink2(egui::vec2(full.width() * 0.22, full.height() * 0.24));
+        let mut m = epaint::Mesh::default();
+        let edge = draw::black(0.34);
+        let clear = draw::black(0.0);
+        for p in [full.left_top(), full.right_top(), full.right_bottom(), full.left_bottom()] {
+            m.colored_vertex(p, edge);
+        }
+        for p in [inner.left_top(), inner.right_top(), inner.right_bottom(), inner.left_bottom()] {
+            m.colored_vertex(p, clear);
+        }
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            m.add_triangle(i, j, 4 + i);
+            m.add_triangle(j, 4 + j, 4 + i);
+        }
+        painter.add(Shape::mesh(m));
+    }
+
     // ---- bottom gradient so the bar sits on the picture ------------------------------------
     let horizon = draw::hex(draw::HORIZON[idx]);
     let grad = Rect::from_min_max(egui::pos2(full.min.x, full.max.y - 320.0), full.max);
@@ -326,8 +346,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let panel_h = 200.0;
     if week_t > 0.001 {
         let pr = Rect::from_min_size(full.min - egui::vec2(0.0, panel_h * (1.0 - week_t)), egui::vec2(w, panel_h));
-        draw::glass(&painter, pr, 0, glass_src, draw::black(0.38));
-        painter.line_segment([pr.left_bottom(), pr.right_bottom()], Stroke::new(1.0_f32, draw::white(0.18)));
+        draw::glass(&painter, pr, 0, glass_src, draw::black(0.5));
+        painter.line_segment([pr.left_bottom(), pr.right_bottom()], Stroke::new(1.0_f32, draw::white(0.08)));
         week_strip(app, ui, pr, phase.key, week_t);
     }
     let week_btn_y = full.min.y + 12.0 + (panel_h + 2.0) * week_t;
@@ -388,8 +408,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let r = Rect::from_center_size(c, egui::vec2(size, size));
         let resp = ui.interact(r, egui::Id::new(("arrow-btn", left)), Sense::click());
         let hv = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-        draw::glass(&painter, r, (size / 2.0) as u8, glass_src, draw::white((0.12 + 0.12 * hv) * t));
-        painter.circle_stroke(c, size / 2.0 - 0.5, Stroke::new(1.0_f32, draw::white(0.3 * t)));
+        draw::glass(&painter, r, (size / 2.0) as u8, glass_src, draw::black((0.35 - 0.1 * hv) * t));
+        painter.circle_stroke(c, size / 2.0 - 0.5, Stroke::new(1.0_f32, draw::white(0.14 * t)));
         draw::chevron(&painter, c, 14.0, left, draw::white(t));
         if resp.clicked() {
             let d: i32 = if left { -1 } else { 1 };
@@ -429,8 +449,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let hover_seg = hover_m.map(|m| solar::phase_at(&b, m)).filter(|_| !editing && app.ov.drag_edge.is_none());
 
     // shadow + glass base
-    draw::soft(&painter, bar.translate(egui::vec2(0.0, 8.0)).shrink2(egui::vec2(8.0, 0.0)), 18, draw::black(0.35), 26.0);
-    draw::glass(&painter, bar, 18, glass_src, draw::white(0.08));
+    draw::soft(&painter, bar.translate(egui::vec2(0.0, 8.0)).shrink2(egui::vec2(8.0, 0.0)), 18, draw::black(0.3), 26.0);
+    draw::glass(&painter, bar, 18, glass_src, draw::black(0.30));
 
     // sky-coloured segments as one mesh with rounded ends (grey until made)
     {
@@ -473,8 +493,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let x = bar.min.x + bar.width() * i as f32 / steps as f32;
             let dx = (x - bar.min.x).min(bar.max.x - x);
             let inset = if dx < radius { radius - (radius * radius - (radius - dx).powi(2)).max(0.0).sqrt() } else { 0.0 };
-            let c = draw::with_alpha(color_at(m_of(x)), 0.72);
-            let top_c = draw::lerp_color(c, draw::white(c.a() as f32 / 255.0), 0.24);
+            let c = draw::with_alpha(draw::lerp_color(color_at(m_of(x)), Color32::BLACK, 0.18), 0.42);
+            let top_c = draw::lerp_color(c, draw::white(c.a() as f32 / 255.0), 0.06);
             let base = mesh.vertices.len() as u32;
             mesh.colored_vertex(egui::pos2(x, bar.min.y + inset), top_c);
             mesh.colored_vertex(egui::pos2(x, bar.max.y - inset), c);
@@ -486,12 +506,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         painter.add(Shape::mesh(mesh));
     }
     // top sheen and edge
-    painter.rect_stroke(bar, 18, Stroke::new(1.0_f32, draw::white(0.32)), egui::StrokeKind::Inside);
+    painter.rect_stroke(bar, 18, Stroke::new(1.0_f32, draw::white(0.14)), egui::StrokeKind::Inside);
     // thin dividers
     for kk in 0..11 {
         let x = x_of(ab[kk]);
         if x > bar.min.x + 6.0 && x < bar.max.x - 6.0 && !(editing && !hidden_edge(&removed, kk)) {
-            painter.line_segment([egui::pos2(x, bar.min.y + 8.0), egui::pos2(x, bar.max.y - 8.0)], Stroke::new(1.0_f32, draw::white(0.22)));
+            painter.line_segment([egui::pos2(x, bar.min.y + 8.0), egui::pos2(x, bar.max.y - 8.0)], Stroke::new(1.0_f32, draw::white(0.10)));
         }
     }
 
@@ -500,8 +520,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         for (s, e) in seg_pieces(&ab, j) {
             let r = Rect::from_min_max(egui::pos2(x_of(s), bar.min.y), egui::pos2(x_of(e), bar.max.y));
             let t = ctx.animate_bool_with_time(egui::Id::new(("seg-hover", j)), true, 0.15);
-            draw::soft(&painter, Rect::from_min_max(egui::pos2(r.min.x + 6.0, r.max.y - 6.0), egui::pos2(r.max.x - 6.0, r.max.y + 6.0)), 8, draw::white(0.20 * t), 18.0);
-            painter.rect_filled(r.intersect(bar.shrink2(egui::vec2(2.0, 1.0))), 6, draw::white(0.07 * t));
+            draw::soft(&painter, Rect::from_min_max(egui::pos2(r.min.x + 6.0, r.max.y - 6.0), egui::pos2(r.max.x - 6.0, r.max.y + 6.0)), 8, draw::white(0.07 * t), 18.0);
+            painter.rect_filled(r.intersect(bar.shrink2(egui::vec2(2.0, 1.0))), 6, draw::white(0.035 * t));
         }
     }
     if let Some((j, at)) = app.ov.pulse {
@@ -509,7 +529,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if t < 1.0 {
             for (s, e) in seg_pieces(&ab, j) {
                 let r = Rect::from_min_max(egui::pos2(x_of(s), bar.min.y), egui::pos2(x_of(e), bar.max.y)).intersect(bar);
-                painter.rect_filled(r.expand(6.0 * t), 8, draw::white(0.22 * (1.0 - t)));
+                painter.rect_filled(r.expand(6.0 * t), 8, draw::white(0.08 * (1.0 - t)));
             }
             ctx.request_repaint();
         } else {
@@ -531,14 +551,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let scale = 0.35 + 0.65 * t;
         let ctr = egui::pos2(x_of(c), bar.center().y - lift + (1.0 - t) * 6.0);
         draw::phase_icon(&painter, p.key, ctr + egui::vec2(0.0, 1.0), 20.0 * scale, draw::black(0.25 * t));
-        draw::phase_icon(&painter, p.key, ctr, 20.0 * scale, draw::white(0.92 * t));
+        draw::phase_icon(&painter, p.key, ctr, 20.0 * scale, draw::white(0.78 * t));
     }
 
     // "now" line
     {
         let x = x_of(now_m);
-        painter.line_segment([egui::pos2(x, bar.min.y - 6.0), egui::pos2(x, bar.max.y + 6.0)], Stroke::new(2.0_f32, draw::white(0.9)));
-        painter.circle_filled(egui::pos2(x, bar.min.y - 7.0), 3.0, Color32::WHITE);
+        painter.line_segment([egui::pos2(x, bar.min.y - 6.0), egui::pos2(x, bar.max.y + 6.0)], Stroke::new(1.5_f32, draw::white(0.7)));
+        painter.circle_filled(egui::pos2(x, bar.min.y - 7.0), 2.5, draw::white(0.8));
     }
 
     // ---- interaction with the bar ---------------------------------------------------------
@@ -593,11 +613,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let x = x_of(sel_shown);
         let r = Rect::from_center_size(egui::pos2(x, bar.center().y), egui::vec2(SCRUB_W, BAR_H + 16.0));
         draw::soft(&painter, r.translate(egui::vec2(0.0, 4.0)), 11, draw::black(0.35 * a), 12.0);
-        draw::glass(&painter, r, 11, glass_src, draw::white(0.10 * a));
-        painter.rect_filled(r, 11, draw::with_alpha(draw::hex(draw::SKY[idx]), 0.35 * a));
-        draw::vgradient(&painter, Rect::from_min_max(r.min + egui::vec2(3.0, 2.0), egui::pos2(r.max.x - 3.0, r.min.y + 22.0)), draw::white(0.30 * a), draw::white(0.0));
-        painter.rect_stroke(r, 11, Stroke::new(1.2_f32, draw::white(0.8 * a)), egui::StrokeKind::Inside);
-        painter.rect_stroke(r.expand(1.0), 12, Stroke::new(1.0_f32, draw::with_alpha(acc.ring, 0.55 * a)), egui::StrokeKind::Outside);
+        draw::glass(&painter, r, 11, glass_src, draw::black(0.25 * a));
+        painter.rect_filled(r, 11, draw::with_alpha(draw::hex(draw::SKY[idx]), 0.30 * a));
+        draw::vgradient(&painter, Rect::from_min_max(r.min + egui::vec2(3.0, 2.0), egui::pos2(r.max.x - 3.0, r.min.y + 18.0)), draw::white(0.08 * a), draw::white(0.0));
+        painter.rect_stroke(r, 11, Stroke::new(1.0_f32, draw::white(0.55 * a)), egui::StrokeKind::Inside);
+        painter.rect_stroke(r.expand(1.0), 12, Stroke::new(1.0_f32, draw::with_alpha(acc.ring, 0.25 * a)), egui::StrokeKind::Outside);
         for (j, p) in PHASES.iter().enumerate() {
             let t = ctx.animate_bool_with_time(egui::Id::new(("scrub-icon", j)), j == idx, 0.25);
             if t > 0.02 {
@@ -616,8 +636,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let bw = g1.size().x.max(g2.size().x) + 28.0;
             let br = Rect::from_center_size(egui::pos2(x.clamp(bar.min.x + bw / 2.0, bar.max.x - bw / 2.0), bar.min.y - 52.0), egui::vec2(bw, 56.0));
             draw::soft(&painter, br.translate(egui::vec2(0.0, 6.0)), 14, draw::black(0.35), 18.0);
-            draw::glass(&painter, br, 14, glass_src, draw::black(0.25));
-            painter.rect_stroke(br, 14, Stroke::new(1.0_f32, draw::white(0.3)), egui::StrokeKind::Inside);
+            draw::glass(&painter, br, 14, glass_src, draw::black(0.5));
+            painter.rect_stroke(br, 14, Stroke::new(1.0_f32, draw::white(0.12)), egui::StrokeKind::Inside);
             painter.text(br.center_top() + egui::vec2(0.0, 8.0), Align2::CENTER_TOP, txt, semi(20.0), Color32::WHITE);
             painter.text(br.center_bottom() - egui::vec2(0.0, 8.0), Align2::CENTER_BOTTOM, sub, font(12.5), draw::white(0.85));
         } else if let Some(lm) = app.ov.last_move {
@@ -649,8 +669,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let hit = ui.interact(hr.expand2(egui::vec2(6.0, 0.0)), egui::Id::new(("edge", kk)), Sense::click_and_drag());
             let active = app.ov.drag_edge == Some(kk);
             let hv = ctx.animate_bool_with_time(hit.id, hit.hovered() || active, 0.12);
-            draw::soft(&painter, hr.expand(3.0), 6, draw::with_alpha(acc.ring, (0.25 + 0.35 * breathe) * (0.6 + 0.4 * hv)), 12.0);
-            painter.rect_filled(hr, 4, draw::white(0.85 + 0.15 * hv));
+            draw::soft(&painter, hr.expand(2.0), 6, draw::with_alpha(acc.ring, (0.10 + 0.15 * breathe) * (0.6 + 0.4 * hv)), 10.0);
+            painter.rect_filled(hr, 4, draw::white(0.75 + 0.2 * hv));
             painter.rect_stroke(hr, 4, Stroke::new(1.0_f32, draw::black(0.25)), egui::StrokeKind::Outside);
             for dy in [-4.0, 0.0, 4.0] {
                 painter.line_segment([egui::pos2(x - 2.0, hr.center().y + dy), egui::pos2(x + 2.0, hr.center().y + dy)], Stroke::new(1.0_f32, draw::black(0.35)));
@@ -707,8 +727,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let x = x_of(b[kk] as f32);
             let br = Rect::from_center_size(egui::pos2(x.clamp(bar.min.x + 120.0, bar.max.x - 120.0), bar.min.y - 54.0), egui::vec2(240.0, 60.0));
             draw::soft(&painter, br.translate(egui::vec2(0.0, 6.0)), 14, draw::black(0.35), 18.0);
-            draw::glass(&painter, br, 14, glass_src, draw::black(0.35));
-            painter.rect_stroke(br, 14, Stroke::new(1.0_f32, draw::white(0.3)), egui::StrokeKind::Inside);
+            draw::glass(&painter, br, 14, glass_src, draw::black(0.55));
+            painter.rect_stroke(br, 14, Stroke::new(1.0_f32, draw::white(0.12)), egui::StrokeKind::Inside);
             painter.text(br.left_top() + egui::vec2(14.0, 9.0), Align2::LEFT_TOP, format!("{} starts at", next_live_name(&removed, kk)), font(12.5), draw::white(0.85));
             let er = Rect::from_min_size(br.left_top() + egui::vec2(14.0, 28.0), egui::vec2(110.0, 24.0));
             let te = ui.put(er, egui::TextEdit::singleline(&mut text).font(semi(15.0)).desired_width(110.0));
@@ -747,9 +767,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if on {
             painter.circle_filled(c, 22.0, acc.fill);
         } else {
-            draw::glass(&painter, r, 22, glass_src, draw::white(0.14 + 0.12 * hv));
+            draw::glass(&painter, r, 22, glass_src, draw::black(0.32 - 0.1 * hv));
         }
-        painter.circle_stroke(c, 21.5, Stroke::new(1.0_f32, draw::white(0.3)));
+        painter.circle_stroke(c, 21.5, Stroke::new(1.0_f32, draw::white(0.14)));
         let col = if on { acc.text } else { Color32::WHITE };
         if which == "pencil" {
             draw::pencil(&painter, c, 20.0, col);
@@ -776,8 +796,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let txt = "Live · following the sun";
         let g = painter.layout_no_wrap(txt.into(), font(13.5), Color32::WHITE);
         let r = Rect::from_min_size(egui::pos2(x, row_y - 16.0), egui::vec2(g.size().x + 40.0, 32.0));
-        draw::glass(&painter, r, 16, glass_src, draw::white(0.12));
-        painter.rect_stroke(r, 16, Stroke::new(1.0_f32, draw::white(0.25)), egui::StrokeKind::Inside);
+        draw::glass(&painter, r, 16, glass_src, draw::black(0.32));
+        painter.rect_stroke(r, 16, Stroke::new(1.0_f32, draw::white(0.12)), egui::StrokeKind::Inside);
         let pulse = 0.6 + 0.4 * (time * 2.0).sin();
         painter.circle_filled(egui::pos2(r.min.x + 16.0, r.center().y), 4.0, draw::with_alpha(draw::hex(0x5ee08a), pulse));
         painter.text(egui::pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, txt, font(13.5), Color32::WHITE);
@@ -954,7 +974,7 @@ fn week_strip(app: &mut App, ui: &mut egui::Ui, panel: Rect, phase_key: &str, al
             painter.rect_filled(r, 10, draw::white(0.12 * alpha));
         }
         let active = day_idx == app.ov.day;
-        painter.rect_stroke(r, 10, Stroke::new(if active { 2.0_f32 } else { 1.0 }, draw::white((if active { 0.95 } else { 0.3 + 0.3 * hv }) * alpha)), egui::StrokeKind::Outside);
+        painter.rect_stroke(r, 10, Stroke::new(if active { 2.0_f32 } else { 1.0 }, draw::white((if active { 0.85 } else { 0.15 + 0.25 * hv }) * alpha)), egui::StrokeKind::Outside);
         let label = day_label(&app.days[day_idx], day_idx);
         painter.text(egui::pos2(r.center().x, r.max.y + 8.0), Align2::CENTER_TOP, label, if active { semi(13.0) } else { font(12.5) }, draw::white((if active { 1.0 } else { 0.75 }) * alpha));
         if resp.clicked() {
@@ -987,7 +1007,7 @@ fn trash_balloon(app: &mut App, ui: &mut egui::Ui, bar: &Rect, b: &Bounds, _sun:
     let red = draw::hex(0xd8434b);
     draw::soft(&painter, br.translate(egui::vec2(0.0, 6.0)), 14, draw::black(0.4), 18.0);
     draw::glass(&painter, br, 14, glass_src, draw::with_alpha(red, 0.92));
-    painter.rect_stroke(br, 14, Stroke::new(1.0_f32, draw::white(0.35)), egui::StrokeKind::Inside);
+    painter.rect_stroke(br, 14, Stroke::new(1.0_f32, draw::white(0.15)), egui::StrokeKind::Inside);
     // little pointer
     let tip = egui::pos2(x, br.max.y + 8.0);
     painter.add(Shape::convex_polygon(vec![egui::pos2(x - 8.0, br.max.y), egui::pos2(x + 8.0, br.max.y), tip], draw::with_alpha(red, 0.92), Stroke::NONE));
@@ -1041,14 +1061,14 @@ fn restore_list(app: &mut App, ui: &mut egui::Ui, btn: &egui::Response, sun: &Bo
     let painter = ui.painter().clone();
     let lr = Rect::from_min_size(egui::pos2(btn.rect.min.x, btn.rect.min.y - lh - 8.0 + (1.0 - t) * 12.0), egui::vec2(lw, lh));
     draw::soft(&painter, lr.translate(egui::vec2(0.0, 6.0)), 12, draw::black(0.4 * t), 18.0);
-    draw::glass(&painter, lr, 12, glass_src, draw::black(0.35 * t));
-    painter.rect_stroke(lr, 12, Stroke::new(1.0_f32, draw::white(0.3 * t)), egui::StrokeKind::Inside);
+    draw::glass(&painter, lr, 12, glass_src, draw::black(0.55 * t));
+    painter.rect_stroke(lr, 12, Stroke::new(1.0_f32, draw::white(0.12 * t)), egui::StrokeKind::Inside);
     let mut pick = None;
     for (i, j) in list.iter().enumerate() {
         let rr = Rect::from_min_size(lr.min + egui::vec2(6.0, 6.0 + i as f32 * row_h), egui::vec2(lw - 12.0, row_h));
         let resp = ui.interact(rr, egui::Id::new(("restore-one", *j)), Sense::click());
         let hv = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-        painter.rect_filled(rr, 8, draw::white(0.14 * hv * t));
+        painter.rect_filled(rr, 8, draw::white(0.07 * hv * t));
         draw::phase_icon(&painter, PHASES[*j].key, rr.left_center() + egui::vec2(16.0, 0.0), 18.0, draw::white(t));
         painter.text(rr.left_center() + egui::vec2(34.0, 0.0), Align2::LEFT_CENTER, format!("Restore {}", PHASES[*j].label), font(13.5), draw::white(t));
         if resp.clicked() {

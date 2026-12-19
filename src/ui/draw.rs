@@ -84,9 +84,10 @@ impl Cover {
 }
 
 /// A rounded rectangle filled with part of a (blurred) picture: the frosted-glass base.
+/// The blurred picture is dimmed so the glass reads as smoked glass, not a bright patch.
 pub fn glass(painter: &egui::Painter, r: Rect, radius: u8, tex: Option<(TextureId, Cover)>, tint: Color32) {
     if let Some((id, cover)) = tex {
-        painter.add(epaint::RectShape::filled(r, radius, Color32::WHITE).with_texture(id, cover.uv_of(r)));
+        painter.add(epaint::RectShape::filled(r, radius, Color32::from_gray(150)).with_texture(id, cover.uv_of(r)));
     }
     painter.rect_filled(r, radius, tint);
 }

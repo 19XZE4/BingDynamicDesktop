@@ -13,7 +13,7 @@ Late afternoon · Sunset · Evening twilight · Night
    **Location**, so the times of day follow your sun.
 3. Under **AI model**, pick a model. The recommended one for your graphics card is marked;
    *Install* downloads it with a progress bar under its name. *Colour grading* needs no download.
-4. Close the window. The app keeps running in the tray, starts with Windows, and makes the new set
+4. Close the window. The app keeps running in the tray and makes the new set
    when the daily picture is posted (or at a time you choose).
 
 ### The main window
@@ -85,8 +85,11 @@ under a non-commercial licence.
 
 ## Files
 
-* Settings: `%APPDATA%\BingDynamicDesktop\config.json`
-* Images, engine, models, logs: `%LOCALAPPDATA%\BingDynamicDesktop\`
+It's portable: settings, pictures, the AI engine, models and logs all go in a `data` folder next
+to the exe (`config.json`, `images\`, `engine\`, `models\`, `app.log`). Move or delete the
+folder to move or remove the app. "Start with Windows" (off by default) is the only thing it
+writes outside that folder. If the exe's folder isn't writable, it uses
+`%LOCALAPPDATA%\BingDynamicDesktop\` instead.
   (`app.log`, `engine.log` for the last AI run)
 
 ## Building

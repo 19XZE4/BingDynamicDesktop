@@ -1,28 +1,48 @@
-//! Where the app keeps its settings, images, AI engine, models and logs.
+//! Where the app keeps its settings, pictures, AI engine, models and logs.
 //!
-//! Settings:   %APPDATA%\BingDynamicDesktop\config.json
-//! Everything else: %LOCALAPPDATA%\BingDynamicDesktop\{images,engine,models,app.log,status.json}
-//! Set BDD_HOME to put everything in one folder instead (used by tests).
+//! The app is portable: everything lives in a `data` folder next to the exe, so the whole
+//! thing can be moved or deleted as one folder. If that folder can't be written (for example
+//! the exe sits in Program Files), it falls back to %LOCALAPPDATA%\BingDynamicDesktop.
+//! Set BDD_HOME to put everything in another folder (used by tests).
 
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 pub const APP_NAME: &str = "BingDynamicDesktop";
 
-fn home_override() -> Option<PathBuf> {
-    std::env::var_os("BDD_HOME").map(PathBuf::from)
+fn writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-test");
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(probe);
+    ok
+}
+
+/// The one folder that holds everything.
+pub fn home() -> PathBuf {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        if let Some(h) = std::env::var_os("BDD_HOME") {
+            return PathBuf::from(h);
+        }
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("data"))) {
+            if writable(&dir) {
+                return dir;
+            }
+        }
+        dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME)
+    })
+    .clone()
 }
 
 pub fn config_dir() -> PathBuf {
-    home_override().unwrap_or_else(|| {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME)
-    })
+    home()
 }
 
 pub fn data_dir() -> PathBuf {
-    home_override().unwrap_or_else(|| {
-        dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME)
-    })
+    home()
 }
 
 pub fn config_file() -> PathBuf {

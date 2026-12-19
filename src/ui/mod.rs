@@ -45,6 +45,7 @@ pub struct App {
     pub hw: Arc<Mutex<Option<Hardware>>>,
     ov: overview::Overview,
     set: settings::SettingsPage,
+    framed: bool,
 }
 
 pub fn run() -> eframe::Result<()> {
@@ -166,6 +167,7 @@ impl App {
             days_at: Instant::now() - Duration::from_secs(60),
             hw,
             ov: overview::Overview::default(),
+            framed: false,
         };
         app.refresh_days();
         app.ov.init_from_status(&app.status, &app.days);
@@ -222,7 +224,21 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.framed {
+            self.framed = true;
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(h) = frame.window_handle() {
+                    if let RawWindowHandle::Win32(w) = h.as_raw() {
+                        crate::winsys::native_window_frame(w.hwnd.get());
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = &frame;
+        }
         self.housekeeping(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(10, 14, 26))).show(ctx, |ui| {
             let full = ui.max_rect();
@@ -242,6 +258,13 @@ impl eframe::App for App {
             }
             let dark = self.page == Page::Overview || settings::is_dark(&self.cfg);
             window_buttons(ui, full, dark);
+            // A thin border so the window doesn't melt into what's behind it (Windows adds its
+            // own border, corners and shadow on top where it can).
+            if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+                let p = ui.painter();
+                p.rect_stroke(full, 0.0, Stroke::new(1.0_f32, Color32::from_black_alpha(200)), egui::StrokeKind::Inside);
+                p.rect_stroke(full.shrink(1.0), 0.0, Stroke::new(1.0_f32, if dark { draw::white(0.07) } else { draw::white(0.5) }), egui::StrokeKind::Inside);
+            }
         });
     }
 
@@ -340,13 +363,14 @@ impl<'a> Btn<'a> {
         let radius = draw::rounded(self.height / 2.0);
         match self.fill {
             Some(f) => {
-                draw::soft(p, r2.translate(egui::vec2(0.0, 3.0)), radius.nw, draw::black(0.25 * alpha), 10.0);
+                draw::soft(p, r2.translate(egui::vec2(0.0, 2.0)), radius.nw, draw::black(0.18 * alpha), 8.0);
                 let f2 = draw::lerp_color(f, Color32::WHITE, 0.12 * hover);
                 p.rect_filled(r2, radius, draw::with_alpha(f2, alpha));
             }
             None => {
-                p.rect_filled(r2, radius, draw::white((0.14 + 0.10 * hover) * alpha));
-                p.rect_stroke(r2, radius, Stroke::new(1.0_f32, draw::white(0.28 * alpha)), egui::StrokeKind::Inside);
+                // smoked glass: darkens what's behind, a faint edge, a little lift on hover
+                p.rect_filled(r2, radius, draw::black((0.34 - 0.10 * hover) * alpha));
+                p.rect_stroke(r2, radius, Stroke::new(1.0_f32, draw::white((0.12 + 0.06 * hover) * alpha)), egui::StrokeKind::Inside);
             }
         }
         if let Some(s) = self.stroke {
