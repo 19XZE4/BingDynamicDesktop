@@ -365,6 +365,7 @@ pub fn process_day_as(
         save_variant(&dir, key, &img)?;
         let _ = std::fs::remove_file(folder.join(quick_name(key)));
         let took = started.elapsed().as_secs_f32();
+        log::info!("Made {key} with {wanted} in {took:.0} s");
         secs_per_image = Some(match secs_per_image {
             Some(prev) => prev * 0.6 + took * 0.4,
             None => took,
