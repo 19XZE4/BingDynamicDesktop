@@ -33,6 +33,8 @@ struct Day {
     images: Vec<String>,
     /// Per time of day: the AI (or final colour) version exists.
     made: Vec<bool>,
+    /// Per time of day: the picture's file time, so the page reloads a remade picture.
+    versions: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +70,7 @@ struct Snapshot {
 
 fn day_entry(folder: &Path) -> Day {
     let info = bing::read_info(folder);
+    let images: Vec<PathBuf> = PHASES.iter().map(|p| pipeline::image_for_day(folder, p.key)).collect();
     Day {
         folder: folder.display().to_string(),
         date: info.as_ref().map(|i| i.date.clone()).unwrap_or_else(|| {
@@ -75,7 +78,18 @@ fn day_entry(folder: &Path) -> Day {
         }),
         title: info.as_ref().map(bing::short_title).unwrap_or_default(),
         source: info.as_ref().map(|i| i.source.clone()).unwrap_or_default(),
-        images: PHASES.iter().map(|p| pipeline::image_for_day(folder, p.key).display().to_string()).collect(),
+        images: images.iter().map(|p| p.display().to_string()).collect(),
+        versions: images
+            .iter()
+            .map(|p| {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            })
+            .collect(),
         made: PHASES.iter().map(|p| folder.join(phases::file_name(p.key)).exists()).collect(),
     }
 }
@@ -200,7 +214,7 @@ fn serve_image(uri: &tauri::http::Uri) -> Response<Vec<u8>> {
     let mime = if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { "image/png" } else { "image/jpeg" };
     Response::builder()
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "max-age=86400")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(bytes)
         .unwrap()
@@ -232,6 +246,9 @@ pub fn run() -> anyhow::Result<()> {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(960.0, 640.0)
                 .decorations(false)
+                .background_color(tauri::window::Color(11, 13, 18, 255))
+                // Keep the web view's cache with the app's other data (the app is portable).
+                .data_directory(paths::data_dir().join("webview"))
                 .resizable(true)
                 .center()
                 .visible(true);

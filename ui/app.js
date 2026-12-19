@@ -4,10 +4,11 @@ import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.j
 
 const TAURI = window.__TAURI__;
 const invoke = TAURI ? TAURI.core.invoke : window.__BDD_MOCK__.invoke;
-const imgUrl = (path, small) => {
+const imgUrl = (path, small, v) => {
   if (!path) return '';
   const base = TAURI ? TAURI.core.convertFileSrc(path, 'img') : window.__BDD_MOCK__.url(path);
-  return small ? `${base}?w=480` : base;
+  const q = [small ? 'w=480' : '', v ? `v=${v}` : ''].filter(Boolean).join('&');
+  return q ? `${base}?${q}` : base;
 };
 const win = () => (TAURI ? TAURI.window.getCurrentWindow() : null);
 
@@ -180,22 +181,41 @@ function App() {
     }, 300);
   };
 
+  // The thin window border is only drawn while the window isn't maximised.
+  const [maxed, setMaxed] = useState(false);
+  useEffect(() => {
+    const w = win();
+    if (!w) return undefined;
+    const check = () => w.isMaximized().then(setMaxed).catch(() => {});
+    check();
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
+  }, []);
+
   if (!snap || !cfg) return html`<div style="position:absolute;inset:0;background:#0b0d12"></div>`;
   const ctx = { snap, cfg, setCfg, setPage, poll };
   return html`
     ${page === 'overview' ? html`<${Overview} ...${ctx} />` : html`<${Settings} ...${ctx} />`}
-    <div class="frame"></div>`;
+    ${maxed ? null : html`<div class="frame"></div>`}`;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------------------------
 function Overview({ snap, cfg, setCfg, setPage }) {
-  const [st, setSt] = useState({});
+  const [st, setSt] = useState(() => {
+    const held = snap.status.held;
+    if (!held) return {};
+    for (let d = 0; d < snap.days.length; d++) {
+      const j = snap.days[d].images.indexOf(held);
+      if (j >= 0) return { day: d, viewMin: j === phaseAt(snap.bounds, snap.now_min) && d === 0 ? undefined : centerOf(snap.bounds, j) };
+    }
+    return {};
+  });
   const set = (p) => setSt((o) => ({ ...o, ...p }));
   const stRef = useRef(st); stRef.current = st;
   const barRef = useRef(null);
-  const sent = useRef(undefined);
+  const sent = useRef(snap.status.held || null);
   const fade = useRef({ layers: [], n: 0 });
   const pill = useRef({ at: null, n: 0 });
   const [, force] = useState(0);
@@ -234,7 +254,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   };
 
   // ---- the picture: the new one fades in over the old one, never through black ----
-  const url = day ? imgUrl(day.images[idx]) : '';
+  const url = day ? imgUrl(day.images[idx], false, day.versions && day.versions[idx]) : '';
   const fl = fade.current;
   if (url && (fl.layers.length === 0 || fl.layers[fl.layers.length - 1].url !== url)) {
     fl.n += 1;
@@ -263,13 +283,18 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const segsRaw = PH.map((q, i) => ({ i, q, s: starts[i], e: ends[i] }));
   segsRaw.push({ i: 0, q: PH[0], s: b[10], e: 1440, tail: true });
   const pulse = st.pulse;
+  const labelW = c12 ? 60 : 38;
+  let lastLabel = -1e9;
   const segs = segsRaw.map((s, si) => {
     const l = (s.s / 1440) * 100, w = ((s.e - s.s) / 1440) * 100;
     const px = (w / 100) * barW;
     const fill = fillOf(s.i);
     const under = !editing && selMin >= s.s && selMin < s.e;
+    const x = (l / 100) * barW;
+    const showTime = s.e - s.s > 0 && x - lastLabel >= labelW && (si === 0 || x <= barW - 24);
+    if (showTime) lastLabel = x;
     return {
-      key: si, label: s.q.label, time: s.e - s.s <= 0 ? '' : T(hhmm(s.s)), tick: `left:${l}%`, pos: `left:${l}%;width:${w}%`,
+      key: si, label: s.q.label, time: showTime ? T(hhmm(s.s)) : '', tick: `left:${l}%`, pos: `left:${l}%;width:${w}%`,
       sky: s.q.sky.replace('linear-gradient(', 'linear-gradient(0deg,'),
       baseFx: fill < 1 ? 'filter: grayscale(1) brightness(0.9) contrast(0.8)' : '',
       fillW: `width:${fill * 100}%`, partial: fill > 0 && fill < 1, icon: ICON[s.q.key],
@@ -370,12 +395,27 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const liveList = PH.map((_, j) => j).filter((j) => !removed.includes(j));
   const step = (d) => { const pos = Math.max(0, liveList.indexOf(idx)); const j = liveList[(pos + d + liveList.length) % liveList.length]; set({ viewMin: j === autoIdx ? null : centerOf(b, j) }); };
 
+  const keyRef = useRef(null);
+  keyRef.current = (e) => {
+    if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+    if (e.key === 'ArrowLeft' && !editing) { e.preventDefault(); step(-1); }
+    else if (e.key === 'ArrowRight' && !editing) { e.preventDefault(); step(1); }
+    else if (e.key === 'Escape') {
+      if (st.trash != null || st.pinned) set({ trash: null, pinned: false, active: null });
+      else if (editing) set({ editing: false, active: null });
+      else if (st.top) set({ top: false });
+      else set({ viewMin: null, day: 0 });
+    }
+  };
+  useEffect(() => { const f = (e) => keyRef.current(e); window.addEventListener('keydown', f); return () => window.removeEventListener('keydown', f); }, []);
+
   // ---- the scrubber's name tag fades a moment after it stops ----
   const pm = pill.current;
   if (pm.at == null) pm.at = selMin;
   if (Math.abs(pm.at - selMin) > 0.5 || st.drag === 'sel') { pm.at = selMin; pm.n += 1; }
   const pillAnim = st.drag === 'sel' ? 'opacity: 1; animation: none' : `animation: ${pm.n % 2 ? 'pillFadeA' : 'pillFadeB'} 1.15s ease forwards`;
-  const selAnim = st.drag === 'sel' ? 'transition: none' : 'transition: left 0.45s cubic-bezier(0.3, 0.7, 0.2, 1)';
+  const grow = 'transform 0.22s cubic-bezier(0.3, 0.7, 0.2, 1.4), box-shadow 0.25s ease';
+  const selAnim = st.drag === 'sel' ? `transition: ${grow}` : `transition: left 0.45s cubic-bezier(0.3, 0.7, 0.2, 1), ${grow}`;
   const barBump = st.drag ? 'transition: none' : 'transition: left 0.4s cubic-bezier(0.3, 0.7, 0.2, 1), width 0.4s cubic-bezier(0.3, 0.7, 0.2, 1)';
   const bumpAnim = st.bump ? `animation: ${st.bump % 2 ? 'barBumpA' : 'barBumpB'} 0.45s ease` : '';
 
@@ -390,7 +430,8 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   } else if (S.busy) etaText = S.activity;
   else if (cfg.ai_paused) etaText = `Paused · ${todayMade} of ${total} made`;
   else if (S.waiting_for_power) etaText = `Waiting for the charger · ${todayMade} of ${total} made`;
-  else if (days.length && todayMade >= total) etaText = 'All wallpapers ready for today';
+  else if (days.length && todayMade >= total && days[0].date >= ymd(new Date())) etaText = 'All wallpapers ready for today';
+  else if (days.length && todayMade >= total) etaText = cfg.run_mode === 'time' ? `Waiting for today's picture · made at ${T(cfg.run_at)}` : "Waiting for today's picture";
   else if (S.last_error) etaText = S.last_error.split('\n')[0].slice(0, 110);
   else if (cfg.run_mode === 'time') etaText = `New wallpapers are made at ${T(cfg.run_at)}`;
   else etaText = "Waiting for today's picture";
@@ -406,7 +447,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
     const dist = Math.abs(j - activeJ);
     const nm = dayNames(d.date);
     return {
-      i, name: nm.name, date: nm.date, title: d.title || '', url: imgUrl(d.images[idx], true),
+      i, name: nm.name, date: nm.date, title: d.title || '', url: imgUrl(d.images[idx], true, d.versions && d.versions[idx]),
       place: `left:${j * PITCH}px;transform:scale(${dist === 0 ? 1.32 : dist === 1 ? 1.1 : 1});opacity:${dist > 3 ? 0.55 : 1}`,
       cap: dist === 0 ? 'opacity:1' : 'opacity:0.75',
     };
@@ -481,7 +522,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           ${segs.map((s) => html`<div key=${'l' + s.key} style="position: absolute; top: 58px; font-size: 11px; color: #e6eaf2; transform: translateX(3px); pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.6); ${barBump}; ${s.tick}">${s.time}</div>`)}
           ${!editing ? html`
             ${dayI === 0 ? html`<div style="position: absolute; top: -6px; height: 64px; width: 3px; margin-left: -1px; background: #ffffff; border-radius: 2px; box-shadow: 0 0 10px rgba(255,255,255,0.9); pointer-events: none; left: ${(nowM / 1440) * 100}%"></div>` : null}
-            <button class="mark" aria-label="Time marker, drag to scrub through the day" onPointerDown=${(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.setPointerCapture?.(e.pointerId); set({ drag: 'sel' }); }} style="position: absolute; top: -8px; height: 68px; width: 28px; margin-left: -14px; padding: 0; border: 1.5px solid ${a.ring}; border-radius: 11px; background: linear-gradient(180deg, rgba(255,255,255,0.4) 0%, rgba(255,255,255,0.12) 48%, rgba(255,255,255,0.04) 52%, rgba(255,255,255,0.16) 100%), ${a.soft}; backdrop-filter: blur(8px) saturate(1.4); box-shadow: 0 0 0 1px rgba(0,0,0,0.25), 0 4px 12px rgba(0,0,0,0.35), 0 0 14px ${a.glow}; cursor: grab; touch-action: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${PH.map((q) => html`<svg key=${q.key} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -9px 0 0 -9px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.75)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${q.key === p.key ? 'opacity:1;transform:scale(1)' : 'opacity:0;transform:scale(0.35)'}"><path d=${ICON[q.key]}></path></svg>`)}</button>
+            <button class=${'mark' + (st.drag === 'sel' ? ' grabbed' : '')} aria-label="Time marker, drag to scrub through the day" onPointerDown=${(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.setPointerCapture?.(e.pointerId); set({ drag: 'sel' }); }} style="position: absolute; top: -8px; height: 68px; width: 28px; margin-left: -14px; padding: 0; border: 1.5px solid ${a.ring}; border-radius: 11px; background: linear-gradient(180deg, rgba(255,255,255,0.4) 0%, rgba(255,255,255,0.12) 48%, rgba(255,255,255,0.04) 52%, rgba(255,255,255,0.16) 100%), ${a.soft}; backdrop-filter: blur(8px) saturate(1.4); box-shadow: 0 0 0 1px rgba(0,0,0,0.25), 0 4px 12px rgba(0,0,0,0.35), 0 0 14px ${a.glow}; cursor: grab; touch-action: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${PH.map((q) => html`<svg key=${q.key} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -9px 0 0 -9px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.75)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${q.key === p.key ? 'opacity:1;transform:scale(1)' : 'opacity:0;transform:scale(0.35)'}"><path d=${ICON[q.key]}></path></svg>`)}</button>
             <div key=${'pill' + (pm.n % 2)} style="position: absolute; top: -34px; transform: translateX(-50%); padding: 3px 10px; border-radius: 8px; background: ${a.acc}; color: ${a.text}; border: 1px solid ${a.ring}; ${pillAnim}; font-size: 12px; font-weight: 600; white-space: nowrap; pointer-events: none; box-shadow: 0 4px 12px rgba(0,0,0,0.35); ${selAnim}; left: ${(selMin / 1440) * 100}%">${p.label}</div>
           ` : null}
           ${editing ? segs.map((s) => html`<div key=${'z' + s.key} class="zone" title=${'Right-click to remove ' + s.label} onContextMenu=${s.ctx} onClick=${() => set({ trash: null })} style="position: absolute; top: 0; height: 52px; ${s.zone}"></div>`) : null}
@@ -526,7 +567,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       </div>
     </div>
 
-    <div style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 232px; background: rgba(14,17,26,0.6); backdrop-filter: blur(18px) saturate(1.2); border-bottom: 1px solid rgba(255,255,255,0.22); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transition: transform 0.35s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateY(${topOpen ? '0' : '-100%'})">
+    <div style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); backdrop-filter: blur(18px) saturate(1.2); border-bottom: 1px solid rgba(255,255,255,0.22); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transition: transform 0.35s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateY(${topOpen ? '0' : '-100%'})">
       <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: 12px; color: #d5dae6"><span><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style="margin-right: 150px">Kept for ${cfg.keep_days} days (change in Settings)</span></div>
       ${dayI > 0 ? html`<button class="jump" onClick=${() => set({ day: 0 })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; padding: 4px 12px; min-height: 26px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(255,255,255,0.16); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
       <button aria-label="Older wallpaper" onClick=${() => set({ day: Math.min(n - 1, dayI + 1) })} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; left: 20px; ${dayI < n - 1 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
@@ -539,7 +580,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           </button>`)}
       </div>
     </div>
-    <button class="wk" onClick=${() => set({ top: !topOpen })} aria-expanded=${topOpen} style="position: absolute; z-index: 8; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; padding: 6px 14px; min-height: 32px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.3); background: rgba(10,12,18,0.45); backdrop-filter: blur(10px); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer; top: ${topOpen ? 214 : 12}px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M3 10h18M8 3v4M16 3v4"></path></svg>${topOpen ? 'Hide past week' : 'Past week'}</button>
+    <button class="wk" onClick=${() => set({ top: !topOpen })} aria-expanded=${topOpen} style="position: absolute; z-index: 8; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; padding: 6px 14px; min-height: 32px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.3); background: rgba(10,12,18,0.45); backdrop-filter: blur(10px); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer; top: ${topOpen ? 246 : 12}px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M3 10h18M8 3v4M16 3v4"></path></svg>${topOpen ? 'Hide past week' : 'Past week'}</button>
     <${WindowButtons} fg="#ffffff" />
     </div>
   </div>`;
@@ -556,6 +597,11 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   const c12 = !!cfg.clock_12h;
   const T = (s) => (c12 ? to12(s) : s);
   const removed = cfg.removed || [];
+  useEffect(() => {
+    const f = (e) => { if (e.key === 'Escape' && !(e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName))) setPage('overview'); };
+    window.addEventListener('keydown', f);
+    return () => window.removeEventListener('keydown', f);
+  }, []);
 
   // colours follow the time of day right now
   const key = PH[phaseAt(snap.bounds, snap.now_min)].key;
@@ -719,8 +765,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
               <div style="width: 84px; display: flex; justify-content: flex-end">
                 ${m.canRemove ? html`<button onClick=${m.remove} style=${smallBtn}>Uninstall</button>` : null}
                 ${m.downloading ? html`<button onClick=${m.cancel} style=${smallBtn}>Cancel</button>` : null}
-                ${m.canInstall && !m.isUse ? html`<button onClick=${m.install} style=${smallBtn}>Install</button>` : null}
-                ${m.isUse && !m.downloading ? html`<span style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: ${a.acc}; color: ${a.text}; border: 1px solid ${a.ring}; font-size: 12px; font-weight: 700; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.18)"><${Icon} d="M5 12l5 5 9-10" size="12" sw="3" />In use</span>` : null}
+                ${m.canInstall ? html`<button onClick=${m.install} style=${smallBtn}>Install</button>` : null}
+                ${m.isUse && m.installed ? html`<span style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: ${a.acc}; color: ${a.text}; border: 1px solid ${a.ring}; font-size: 12px; font-weight: 700; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.18)"><${Icon} d="M5 12l5 5 9-10" size="12" sw="3" />In use</span>` : null}
               </div>
             </div>`)}
         </div>
@@ -755,7 +801,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
           <h2 style="margin: 0; font-size: 15px; font-weight: 700">Desktop & ${osName}</h2>
           <div style="display: flex; gap: 18px; align-items: center; flex-wrap: wrap; font-size: 14px">
             <span style="display: flex; gap: 8px; align-items: center">Clock <span role="radiogroup" aria-label="Clock" style="display: inline-flex; padding: 3px; border-radius: 10px; background: var(--input); border: 1px solid var(--inputB)"><button role="radio" aria-checked=${!c12} onClick=${() => setCfg({ clock_12h: false })} class="sq" style="padding: 5px 12px; min-height: 30px; border: 0; border-radius: 7px; font: 600 12px Inter, sans-serif; cursor: pointer; ${seg(!c12)}">24-hour</button><button role="radio" aria-checked=${c12} onClick=${() => setCfg({ clock_12h: true })} class="sq" style="padding: 5px 12px; min-height: 30px; border: 0; border-radius: 7px; font: 600 12px Inter, sans-serif; cursor: pointer; ${seg(c12)}">12-hour</button></span></span>
-            <label style="display: flex; gap: 8px; align-items: center">Picture fit <select onChange=${(e) => setCfg({ fit: e.target.value })} style=${inputS}>${FITS.map(([v, l]) => html`<option value=${v} selected=${v === cfg.fit}>${l}</option>`)}</select></label>
+            <label style="display: flex; gap: 8px; align-items: center">Picture fit <select class="sel" onChange=${(e) => setCfg({ fit: e.target.value })} style=${inputS}>${FITS.map(([v, l]) => html`<option value=${v} selected=${v === cfg.fit}>${l}</option>`)}</select></label>
           </div>
           <label style="display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.lock_screen} onChange=${(e) => setCfg({ lock_screen: e.target.checked })} style="${check}; margin-top: 1px" /><span>Use the same wallpaper on the lock screen<br /><span style="font-size: 12px; color: var(--fg2)">It changes with the time of day too</span></span></label>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.run_at_startup} onChange=${(e) => setCfg({ run_at_startup: e.target.checked })} style=${check} />Start with ${osName}</label>
@@ -764,11 +810,11 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
         <section style=${card}>
           <h2 style="margin: 0; font-size: 15px; font-weight: 700">Location</h2>
           <div style="font-size: 12px; color: var(--fg2); margin-top: -6px">Used to work out sunrise and sunset. To move or skip a time of day, use edit mode on the overview.</div>
-          <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap"><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="ctry">Country</label><select id="ctry" onChange=${(e) => setCfg({ country: e.target.value })} style=${inputS}>${COUNTRIES.map(([v, l]) => html`<option value=${v} selected=${v === cfg.country}>${l}</option>`)}</select><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="zip">ZIP or postal code</label><input id="zip" value=${zip} placeholder="ZIP code" onInput=${(e) => setZip(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter') lookup(); }} onBlur=${() => { if (zip.trim() && zip.trim() !== cfg.zipcode) lookup(); }} style="${inputS}; width: 90px" /><span style="font-size: 13px; color: var(--fg2)">${zipMsg || sunText}</span></div>
+          <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap"><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="ctry">Country</label><select class="sel" id="ctry" onChange=${(e) => setCfg({ country: e.target.value })} style=${inputS}>${COUNTRIES.map(([v, l]) => html`<option value=${v} selected=${v === cfg.country}>${l}</option>`)}</select><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="zip">ZIP or postal code</label><input id="zip" value=${zip} placeholder="ZIP code" onInput=${(e) => setZip(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter') lookup(); }} onBlur=${() => { if (zip.trim() && zip.trim() !== cfg.zipcode) lookup(); }} style="${inputS}; width: 90px" /><span style="font-size: 13px; color: var(--fg2)">${zipMsg || sunText}</span></div>
         </section>
       </div>
     </div>
-    <div style="font-size: 11px; color: var(--fg2); text-align: right">Bing Dynamic Desktop ${snap.version}</div>
+    <div style="font-size: 11px; line-height: 1.5; color: var(--fg2); text-align: right">Bing Dynamic Desktop ${snap.version}<br />© 2026 Ziobro Industries Corp. All rights reserved.</div>
   </div>
   <${WindowButtons} fg="var(--fg)" />
   </div>

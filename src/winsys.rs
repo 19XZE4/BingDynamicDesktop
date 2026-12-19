@@ -230,6 +230,7 @@ if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }
 
 /// Give the borderless window Windows' own border, rounded corners (Windows 11) and shadow.
 #[cfg(windows)]
+#[allow(dead_code)] // the Tauri window gets its border and shadow from Tauri now
 pub fn native_window_frame(hwnd: isize) {
     use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
     use windows_sys::Win32::UI::Controls::MARGINS;

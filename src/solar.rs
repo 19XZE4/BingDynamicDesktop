@@ -304,6 +304,7 @@ pub fn span(b: &Bounds, j: usize) -> (u32, u32) {
     }
 }
 
+#[allow(dead_code)] // kept for the tray and tests
 pub fn width_of(b: &Bounds, j: usize) -> u32 {
     if j == 0 {
         b[0] + (1440 - b[10])
@@ -312,6 +313,7 @@ pub fn width_of(b: &Bounds, j: usize) -> u32 {
     }
 }
 
+#[allow(dead_code)] // kept for the tray and tests
 pub fn center_of(b: &Bounds, j: usize) -> f32 {
     if j == 0 {
         if b[0] >= 1440 - b[10] {
