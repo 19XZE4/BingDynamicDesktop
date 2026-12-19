@@ -228,6 +228,20 @@ if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }
     }
 }
 
+/// Give the borderless window Windows' own border, rounded corners (Windows 11) and shadow.
+#[cfg(windows)]
+pub fn native_window_frame(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let round: u32 = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const u32 as *const _, 4);
+        let m = MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 };
+        DwmExtendFrameIntoClientArea(hwnd, &m);
+    }
+}
+
 /// Returns false if the window is already open in another process.
 pub fn acquire_window_instance() -> bool {
     #[cfg(windows)]

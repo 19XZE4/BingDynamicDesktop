@@ -104,7 +104,7 @@ impl Default for Config {
             clock_12h: false,
             fit: "fill".into(),
             lock_screen: true,
-            run_at_startup: true,
+            run_at_startup: false,
             plugged_in_only: false,
             paused: false,
             setup_done: false,

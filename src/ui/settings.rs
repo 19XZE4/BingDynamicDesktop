@@ -11,7 +11,6 @@ use super::draw;
 use super::{font, semi, App, Btn, Page};
 use crate::config::Config;
 use crate::daemon::send_command;
-use crate::phases::PHASES;
 use crate::{engine, geocode, paths, solar, sources, winsys};
 
 const COUNTRIES: &[(&str, &str)] = &[
@@ -94,9 +93,9 @@ fn theme(key: &str) -> Theme {
     if dark {
         Theme {
             top, bottom, dark,
-            card: draw::white(0.07), card_line: draw::white(0.12),
-            fg: Color32::from_gray(240), fg2: Color32::from_rgb(178, 188, 214),
-            input: draw::white(0.10), input_line: draw::white(0.20),
+            card: draw::black(0.22), card_line: draw::white(0.06),
+            fg: Color32::from_gray(236), fg2: Color32::from_rgb(170, 180, 206),
+            input: draw::black(0.25), input_line: draw::white(0.12),
         }
     } else {
         Theme {
@@ -319,121 +318,134 @@ fn schedule_card(app: &mut App, ui: &mut egui::Ui, th: &Theme, acc: draw::Accent
     });
 }
 
-/// The big glass bar: what tonight will look like, redrawn live as settings change.
+/// The big bar: what tonight will look like, from 22:00 the evening before. Redrawn live as
+/// settings change; drag the start marker to pick the time the AI starts.
 fn tonight_bar(app: &mut App, ui: &mut egui::Ui, th: &Theme, acc: draw::Accent, width: f32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(width, 120.0), Sense::hover());
-    let p = ui.painter().clone();
-    let bar = Rect::from_min_size(egui::pos2(r.min.x, r.min.y + 34.0), egui::vec2(width, 46.0));
-    let x_of = |m: f32| bar.min.x + m.clamp(0.0, 1440.0) / 1440.0 * bar.width();
-    let b = solar::bounds(&app.cfg, Utc::now());
+    const FROM: f32 = 22.0 * 60.0;
+    let rel = |m: f32| (m - FROM).rem_euclid(1440.0);
     let tier = app.tier_in_use().to_string();
-    let live: Vec<usize> = (0..11).filter(|j| !app.cfg.removed.contains(j)).collect();
-    let post = post_minute(&app.cfg) as f32;
-    let start = if app.cfg.run_mode == "time" {
-        let at = solar::parse_hhmm(&app.cfg.run_at).map(to_min).unwrap_or(240) as f32;
-        if at >= post { at } else { post }
-    } else {
-        post
-    };
-    let per = minutes_per_image(&tier);
-    // the order the set is made in: the time of day showing at the start first
-    let first = solar::phase_at(&b, start);
-    let pos0 = live.iter().position(|j| *j == first).unwrap_or(0);
-    let mut ready_at = [0f32; 11];
-    for (n, i) in (0..live.len()).enumerate() {
-        let j = live[(pos0 + i) % live.len()];
-        ready_at[j] = start + per * (n as f32 + 1.0);
-    }
-    let finish = start + per * live.len() as f32;
+    let basic = tier == "basic";
+    let live_count = (0..11).filter(|j| !app.cfg.removed.contains(j)).count() as f32;
+    let arrive = rel(post_minute(&app.cfg) as f32);
+    let run_at = solar::parse_hhmm(&app.cfg.run_at).map(to_min).unwrap_or(240) as f32;
+    let start = if app.cfg.run_mode == "time" { arrive.max(rel(run_at)) } else { arrive };
+    let run_len = (minutes_per_image(&tier) * live_count).max(2.0);
+    let end = start + run_len;
+    let span = (7.0 * 60.0f32).max(end + 150.0).max(rel(run_at) + 90.0).min(1440.0);
+    let quick = app.cfg.interim == "quick" && !basic;
+    let wait = start > arrive + 0.5;
+    let twelve = app.cfg.clock_12h;
+    let clock = move |r: f32| crate::config::fmt_clock(((FROM + r).rem_euclid(1440.0)) as u32, twelve);
 
-    // glass base and sky colours
-    draw::soft(&p, bar.translate(egui::vec2(0.0, 6.0)), 14, draw::black(if th.dark { 0.35 } else { 0.12 }), 18.0);
-    p.rect_filled(bar, 14, if th.dark { draw::white(0.06) } else { draw::white(0.5) });
-    let mut mesh = eframe::egui::epaint::Mesh::default();
-    let steps = (bar.width() / 3.0) as usize;
-    for i in 0..=steps {
-        let x = bar.min.x + bar.width() * i as f32 / steps as f32;
-        let m = (x - bar.min.x) / bar.width() * 1440.0;
-        let j = solar::phase_at(&b, m.min(1439.9));
-        // before each slot's new picture is ready, show what stands in for it
-        let made = m >= ready_at[j] && m >= start;
-        let base = draw::hex(draw::SKY[j]);
-        let c = if made {
-            base
-        } else if app.cfg.interim == "quick" && tier != "basic" && m >= post {
-            draw::lerp_color(base, draw::hex(0xf2b765), 0.45)
+    let (r, _) = ui.allocate_exact_size(egui::vec2(width, 132.0), Sense::hover());
+    let p = ui.painter().clone();
+    let bar = Rect::from_min_size(egui::pos2(r.min.x, r.min.y + 30.0), egui::vec2(width, 44.0));
+    let x_of = |m: f32| bar.min.x + (m / span).clamp(0.0, 1.0) * bar.width();
+    let m_of = |x: f32| ((x - bar.min.x) / bar.width()).clamp(0.0, 1.0) * span;
+
+    // blocks
+    let navy = draw::hex(0x2e3a72);
+    let teal = draw::hex(0x2f9f96);
+    let orange = draw::hex(0xe48a3c);
+    let gold = draw::hex(0xf2b864);
+    let mut blocks: Vec<(f32, f32, Color32, String, bool)> = vec![(0.0, arrive, navy, "Yesterday's set".into(), false)];
+    if wait {
+        if quick {
+            blocks.push((arrive, start, teal, "Quick colour version".into(), false));
         } else {
-            draw::lerp_color(base, draw::hex(0x8a909c), 0.65)
+            blocks.push((arrive, start, navy, "Yesterday's set, still up".into(), true));
+        }
+    }
+    blocks.push((start, end, orange, if basic { "Colour grading".into() } else { "AI".into() }, false));
+    blocks.push((end, span, gold, format!("Today's set · ready {}", clock(end)), false));
+    p.rect_filled(bar, 12, th.input);
+    for (i, (a, b, c, label, striped)) in blocks.iter().enumerate() {
+        let x0 = x_of(*a) + if i == 0 { 0.0 } else { 1.5 };
+        let x1 = x_of(*b) - if i + 1 == blocks.len() { 0.0 } else { 1.5 };
+        if x1 - x0 < 1.0 {
+            continue;
+        }
+        let br = Rect::from_min_max(egui::pos2(x0, bar.min.y), egui::pos2(x1, bar.max.y));
+        let rad = egui::CornerRadius {
+            nw: if i == 0 { 12 } else { 4 },
+            sw: if i == 0 { 12 } else { 4 },
+            ne: if i + 1 == blocks.len() { 12 } else { 4 },
+            se: if i + 1 == blocks.len() { 12 } else { 4 },
         };
-        let radius = 14.0;
-        let dx = (x - bar.min.x).min(bar.max.x - x);
-        let inset = if dx < radius { radius - (radius * radius - (radius - dx).powi(2)).max(0.0).sqrt() } else { 0.0 };
-        let base_i = mesh.vertices.len() as u32;
-        mesh.colored_vertex(egui::pos2(x, bar.min.y + inset), draw::with_alpha(draw::lerp_color(c, Color32::WHITE, 0.15), 0.85));
-        mesh.colored_vertex(egui::pos2(x, bar.max.y - inset), draw::with_alpha(c, 0.85));
-        if i > 0 {
-            mesh.add_triangle(base_i - 2, base_i - 1, base_i);
-            mesh.add_triangle(base_i - 1, base_i, base_i + 1);
-        }
-    }
-    p.add(egui::Shape::mesh(mesh));
-    p.rect_stroke(bar, 14, Stroke::new(1.0_f32, draw::white(0.4)), egui::StrokeKind::Inside);
-    for (j, ph) in PHASES.iter().enumerate() {
-        let wpx = solar::width_of(&b, j) as f32 / 1440.0 * bar.width();
-        if wpx > 30.0 {
-            draw::phase_icon(&p, ph.key, egui::pos2(x_of(solar::center_of(&b, j)), bar.center().y), 18.0, draw::white(0.9));
-        }
-    }
-    // marks
-    let clock = |m: f32| app.cfg.clock(m.rem_euclid(1440.0) as u32);
-    let marks: Vec<(f32, String)> = {
-        let mut v = vec![(post, format!("New picture {}", clock(post)))];
-        if (start - post).abs() > 1.0 {
-            v.push((start, format!("Starts {}", clock(start))));
-        }
-        if tier != "basic" {
-            v.push((finish, format!("All ready ~{}", clock(finish))));
-        }
-        v
-    };
-    let mut last_right = f32::MIN;
-    for (m, label) in marks {
-        let x = x_of(m);
-        p.line_segment([egui::pos2(x, bar.min.y - 6.0), egui::pos2(x, bar.max.y + 4.0)], Stroke::new(2.0_f32, acc.fill));
-        p.circle_filled(egui::pos2(x, bar.min.y - 6.0), 3.5, acc.fill);
-        let g = p.layout_no_wrap(label.clone(), semi(12.5), th.fg);
-        let mut lx = (x - g.size().x / 2.0).clamp(bar.min.x, bar.max.x - g.size().x);
-        let mut ly = r.min.y + 4.0;
-        if lx < last_right + 8.0 {
-            lx = lx.max(last_right + 8.0);
-            ly = r.min.y + 4.0;
-            if lx + g.size().x > bar.max.x {
-                lx = (x - g.size().x / 2.0).clamp(bar.min.x, bar.max.x - g.size().x);
-                ly = bar.max.y + 6.0;
+        p.rect_filled(br, rad, *c);
+        if *striped {
+            let cp = p.with_clip_rect(br);
+            let mut x = br.min.x - br.height();
+            while x < br.max.x {
+                cp.line_segment([egui::pos2(x, br.max.y), egui::pos2(x + br.height(), br.min.y)], Stroke::new(5.0_f32, draw::hex(0x263063)));
+                x += 14.0;
             }
         }
-        p.galley(egui::pos2(lx, ly), g.clone(), th.fg);
+        draw::vgradient(&p, Rect::from_min_max(br.min + egui::vec2(2.0, 1.0), egui::pos2(br.max.x - 2.0, br.min.y + 14.0)), draw::white(0.10), draw::white(0.0));
+        let text_col = if *c == gold || *c == orange { draw::hex(0x2a1606) } else { Color32::WHITE };
+        let g = p.layout_no_wrap(label.clone(), semi(12.5), text_col);
+        if g.size().x + 16.0 < br.width() {
+            p.galley(egui::pos2(br.min.x + 10.0, br.center().y - g.size().y / 2.0), g, text_col);
+        }
+    }
+
+    // marks: 22:00, picture arrives, AI starts (draggable)
+    let mut marks: Vec<(f32, String)> = vec![(0.0, clock(0.0)), (arrive, format!("New picture ~{}", clock(arrive)))];
+    if wait {
+        marks.push((start, format!("AI starts {}", clock(start))));
+    }
+    let mut last_right = f32::MIN;
+    for (m, label) in &marks {
+        let x = x_of(*m);
+        p.line_segment([egui::pos2(x, bar.min.y - 5.0), egui::pos2(x, bar.max.y)], Stroke::new(1.0_f32, th.fg2));
+        let g = p.layout_no_wrap(label.clone(), font(12.5), th.fg);
+        let mut lx = (x - if *m == 0.0 { 0.0 } else { g.size().x / 2.0 }).clamp(bar.min.x, bar.max.x - g.size().x);
+        if lx < last_right + 10.0 {
+            lx = last_right + 10.0;
+        }
+        p.galley(egui::pos2(lx, r.min.y + 6.0), g.clone(), th.fg);
         last_right = lx + g.size().x;
     }
-    // hour labels
-    for hr in [0u32, 6, 12, 18, 24] {
-        let x = x_of(hr as f32 * 60.0);
-        let txt = if hr == 24 { app.cfg.clock(0) } else { app.cfg.clock(hr * 60) };
-        let al = if hr == 0 { Align2::LEFT_TOP } else if hr == 24 { Align2::RIGHT_TOP } else { Align2::CENTER_TOP };
-        p.text(egui::pos2(x, bar.max.y + 6.0), al, txt, font(11.5), th.fg2);
+
+    // the start handle
+    let hx = x_of(start);
+    let knob = egui::pos2(hx, bar.max.y + 10.0);
+    let hit = ui.interact(Rect::from_center_size(egui::pos2(hx, bar.center().y + 6.0), egui::vec2(22.0, 66.0)), egui::Id::new("tonight-start"), Sense::drag());
+    let hv = ui.ctx().animate_bool_with_time(hit.id, hit.hovered() || hit.dragged(), 0.12);
+    p.line_segment([egui::pos2(hx, bar.min.y - 2.0), egui::pos2(hx, bar.max.y + 4.0)], Stroke::new(2.0_f32, acc.ring));
+    p.circle_filled(knob, 7.0 + 1.5 * hv, acc.fill);
+    p.circle_stroke(knob, 7.0 + 1.5 * hv, Stroke::new(1.5_f32, if th.dark { Color32::WHITE } else { th.fg }));
+    if hit.hovered() || hit.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    // story
+    if hit.dragged() {
+        if let Some(pp) = hit.interact_pointer_pos() {
+            let m = ((m_of(pp.x) / 15.0).round() * 15.0).max(arrive);
+            let abs = (FROM + m).rem_euclid(1440.0) as u32;
+            app.cfg.run_mode = if (m - arrive).abs() < 1.0 { "asap".into() } else { "time".into() };
+            if app.cfg.run_mode == "time" {
+                app.cfg.run_at = format!("{:02}:{:02}", abs / 60, abs % 60);
+                app.set.run_at = app.cfg.run_at.clone();
+            }
+        }
+    }
+    p.text(egui::pos2(bar.max.x, bar.max.y + 6.0), Align2::RIGHT_TOP, clock(span), font(11.5), th.fg2);
+    p.text(egui::pos2(knob.x + 14.0, knob.y), Align2::LEFT_CENTER, "drag to choose when the AI starts", font(11.5), th.fg2);
+
+    // the story
     let source = sources::label(&app.cfg.source);
-    let when = if app.cfg.run_mode == "time" && (start - post).abs() > 1.0 {
-        format!("Your PC starts making the new set at {}", clock(start))
+    let story = if basic {
+        format!("When {source}'s new picture arrives around {}, the colour-graded set is ready within a minute.", clock(arrive))
+    } else if quick {
+        if wait {
+            format!("When {source}'s new picture arrives around {}, you get quick colour-graded versions of it within seconds. At {} the AI starts, and each wallpaper is upgraded as soon as it's done (all by about {}).", clock(arrive), clock(start), clock(end))
+        } else {
+            format!("When {source}'s new picture arrives around {}, you get quick colour-graded versions within seconds while the AI works. Each wallpaper is upgraded as soon as it's done (all by about {}).", clock(arrive), clock(end))
+        }
+    } else if wait {
+        format!("Yesterday's wallpapers stay up after the new picture arrives (around {}), so nothing changes suddenly. At {} the AI starts, and each new wallpaper replaces yesterday's as soon as it's done (all by about {}).", clock(arrive), clock(start), clock(end))
     } else {
-        "Your PC starts making the new set right away".to_string()
-    };
-    let story = if tier == "basic" {
-        format!("Around {} {} has a new picture, and the colour-graded set is ready within a minute.", clock(post), source)
-    } else {
-        let until = if app.cfg.interim == "quick" { "you'll see a quick colour version of the new picture" } else { "you'll see yesterday's version of that time of day" };
-        format!("Around {} {} has a new picture. {when} and should finish by about {}. Until each one is ready, {until}.", clock(post), source, clock(finish))
+        format!("Yesterday's wallpapers stay up while the AI works, so nothing changes suddenly. Each new wallpaper replaces yesterday's as soon as it's done (all by about {}).", clock(end))
     };
     let g = p.layout(story, font(13.5), th.fg2, width);
     p.galley(egui::pos2(r.min.x, r.max.y - g.size().y + 2.0), g, th.fg2);
