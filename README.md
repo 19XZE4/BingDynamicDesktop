@@ -8,7 +8,7 @@ Late afternoon · Sunset · Evening twilight · Night
 
 ## Using it
 
-1. Run `bing-dynamic-desktop.exe`. A sun icon appears in the tray and the main window opens.
+1. Unzip, keeping `WebView2Loader.dll` next to the exe, and run `bing-dynamic-desktop.exe`. A sun icon appears in the tray and the main window opens.
 2. Click the gear (under the pencil, right of the timeline) and enter your ZIP code under
    **Location**, so the times of day follow your sun.
 3. Under **AI model**, pick a model. The recommended one for your graphics card is marked;
@@ -92,6 +92,14 @@ writes outside that folder. If the exe's folder isn't writable, it uses
 `%LOCALAPPDATA%\BingDynamicDesktop\` instead.
   (`app.log`, `engine.log` for the last AI run)
 
+## The window
+
+The window is HTML/CSS (in `ui/`, built into the exe) shown by [Tauri](https://tauri.app): WebView2 on
+Windows (built into Windows 10 and 11), WKWebView on macOS, WebKitGTK on Linux. The Rust side
+(`src/window.rs`) gives the page its data and serves the pictures. That keeps the frosted
+glass, blur and animations from the design, and makes macOS and Linux ports mostly a matter of
+wallpaper and tray code.
+
 ## Building
 
 ```sh
@@ -99,6 +107,9 @@ cargo build --release                                   # on Windows
 cargo build --release --target x86_64-pc-windows-gnu    # cross-compile from Linux (needs mingw-w64)
 cargo test
 ```
+
+On Linux you need the WebKitGTK dev packages (`libwebkit2gtk-4.1-dev`). Tauri crates are pinned
+in `Cargo.lock` (newer tauri-macros/codegen releases don't match tauri 2.11.6).
 
 Command-line options: `--settings`, `--background`, `--once [--force]`, `--schedule`,
 `--process-folder <dir>`.

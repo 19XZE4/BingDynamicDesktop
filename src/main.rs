@@ -28,7 +28,7 @@ mod sources;
 mod status;
 #[cfg(windows)]
 mod tray;
-mod ui;
+mod window;
 mod winsys;
 
 use simplelog::{ConfigBuilder, LevelFilter, WriteLogger};
@@ -56,7 +56,7 @@ fn main() {
             winsys::focus_existing_window();
             return;
         }
-        if let Err(e) = ui::run() {
+        if let Err(e) = window::run() {
             log::error!("Window failed: {e}");
         }
         return;
