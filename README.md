@@ -129,7 +129,7 @@ then installs it once no pictures are being made and the window is closed.
 Downloads go in `data\update\`. The replaced exe and `WebView2Loader.dll` stay next to the new
 ones as `.old` files until the next start. Only release zips named
 `BingDynamicDesktop-vX.Y.Z-windows.zip` (or `-linux`, `-macos`) are picked up, so releases are
-made with `scripts/release.sh` (see [Releasing](#releasing)).
+made automatically by GitHub Actions (see [Releasing](#releasing)).
 
 ## The window
 
@@ -150,33 +150,20 @@ cargo test
 On Linux you need the WebKitGTK dev packages (`libwebkit2gtk-4.1-dev`). Tauri crates are pinned
 in `Cargo.lock` (newer tauri-macros/codegen releases don't match tauri 2.11.6).
 
-On a Mac, `packaging/macos/build.sh` builds the app for Apple Silicon and Intel and zips it as
-`dist/BingDynamicDesktop-vX.Y.Z-macos.zip`, and `packaging/linux/build.sh` makes
-`dist/BingDynamicDesktop-vX.Y.Z-linux.zip`. GitHub Actions runs both on every push to `main`
-(workflows "macOS build" and "Linux build", the Linux one on Ubuntu 22.04 for older distros);
-the zips are under each run's **Artifacts**.
-
 Command-line options: `--settings`, `--background`, `--once [--force]`, `--schedule`,
 `--process-folder <dir>`, `--set-wallpaper <picture> [fit]`.
 
 ### Releasing
 
-Installed copies update from GitHub releases, so make each one with `scripts/release.sh`, on
-Linux with mingw-w64, `zip` and a signed-in `gh`. Bump `version` in `Cargo.toml`, build once so
-`Cargo.lock` follows, commit, then:
+Releases are automatic. Every push to `main` builds Windows, macOS and Linux on GitHub Actions
+(workflow "Build and release"). When the `version` in `Cargo.toml` has no `vX.Y.Z` tag yet,
+the same run tags that commit and publishes the release with
+`BingDynamicDesktop-vX.Y.Z-windows.zip`, `-macos.zip` and `-linux.zip`, which installed copies
+pick up through "Check for updates". So to release: bump `version` in `Cargo.toml`, build once
+so `Cargo.lock` follows, optionally write `release-notes/vX.Y.Z.md`, commit and push.
 
-```sh
-scripts/release.sh 0.3.2 --dry-run          # checks and zips, only prints the git/GitHub steps
-scripts/release.sh 0.3.2 --notes notes.md   # the real thing (--linux adds a Linux zip)
-```
-
-It checks that the version matches `Cargo.toml` and is newer than the last release, that `main`
-is clean and up to date with GitHub, and that the tag is new. Then it builds the Windows exe,
-zips it with `WebView2Loader.dll` and this README as `BingDynamicDesktop-vX.Y.Z-windows.zip` in
-place of the old zip in `dist/`, commits ("Add Windows build vX.Y.Z"), tags `vX.Y.Z`, pushes,
-creates the GitHub release with the zips, and checks that GitHub lists it as the latest release.
-Without `--notes`, the release text is the list of commits since the last tag. `SKIP_BUILD=1`
-makes a dry run skip the builds.
+The zips can also be built by hand with `packaging/windows/build.sh` (cross-compiles on Linux
+with mingw-w64), `packaging/linux/build.sh` and `packaging/macos/build.sh` (on a Mac).
 
 ## Licence
 
