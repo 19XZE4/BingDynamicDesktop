@@ -13,27 +13,43 @@ use std::{env, fs, thread};
 /// Longest we wait for a desktop tool before giving up on it.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Desktops with their own way of setting the wallpaper. Gnome also covers Unity, Budgie and
-/// Pantheon, which read the GNOME settings.
+/// Desktops with their own way of setting the wallpaper. Gnome also covers Unity, Budgie,
+/// Pantheon and GNOME Flashback, which read the GNOME settings. Wlroots is any other Wayland
+/// compositor that leaves the wallpaper to a helper (river, Wayfire, niri, labwc, Qtile...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Desktop { Gnome, Cinnamon, Mate, Xfce, Kde, Lxqt, Lxde, Sway, Other }
+enum Desktop { Gnome, Cinnamon, Mate, Xfce, Kde, Lxqt, Lxde, Sway, Hyprland, Cosmic, Deepin, Wlroots, Other }
 
-/// Name fragments, checked in order (so "xubuntu" is XFCE, not GNOME).
-const DESKTOP_NAMES: [(&str, Desktop); 16] = [
+/// Name fragments, checked in order (so "xubuntu" is XFCE, not GNOME, and "LXDE-pi-wayfire"
+/// is LXDE).
+const DESKTOP_NAMES: [(&str, Desktop); 27] = [
     ("cinnamon", Desktop::Cinnamon), ("mate", Desktop::Mate), ("xfce", Desktop::Xfce), ("xubuntu", Desktop::Xfce),
     ("kde", Desktop::Kde), ("plasma", Desktop::Kde), ("kubuntu", Desktop::Kde), ("lxqt", Desktop::Lxqt),
-    ("lubuntu", Desktop::Lxqt), ("lxde", Desktop::Lxde), ("sway", Desktop::Sway), ("gnome", Desktop::Gnome),
+    ("lubuntu", Desktop::Lxqt), ("lxde", Desktop::Lxde), ("sway", Desktop::Sway), ("hyprland", Desktop::Hyprland),
+    ("cosmic", Desktop::Cosmic), ("deepin", Desktop::Deepin), ("dde", Desktop::Deepin), ("gnome", Desktop::Gnome),
     ("unity", Desktop::Gnome), ("budgie", Desktop::Gnome), ("pantheon", Desktop::Gnome), ("ubuntu", Desktop::Gnome),
+    ("river", Desktop::Wlroots), ("wayfire", Desktop::Wlroots), ("niri", Desktop::Wlroots), ("labwc", Desktop::Wlroots),
+    ("qtile", Desktop::Wlroots), ("dwl", Desktop::Wlroots), ("hikari", Desktop::Wlroots),
 ];
 
 /// The desktop from XDG_CURRENT_DESKTOP (colon-separated, first known name wins), else from
-/// DESKTOP_SESSION.
+/// DESKTOP_SESSION. Short names ("dde", "dwl") must match a whole name, not part of one.
 fn detect(current: &str, session: &str) -> Desktop {
     let known = |name: &str| {
         let name = name.to_ascii_lowercase();
-        DESKTOP_NAMES.iter().find(|(key, _)| name.contains(key)).map(|&(_, d)| d)
+        let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+        DESKTOP_NAMES
+            .iter()
+            .find(|(key, _)| if key.len() <= 3 { base == *key } else { name.contains(key) })
+            .map(|&(_, d)| d)
     };
-    current.split(':').chain([session]).filter(|n| !n.is_empty()).find_map(known).unwrap_or(Desktop::Other)
+    let found = current.split(':').chain([session]).filter(|n| !n.is_empty()).find_map(known);
+    // A Wayland session we don't know by name still has its own compositor; the helpers that
+    // work on wlroots-style compositors are the best bet there.
+    found.unwrap_or(Desktop::Other)
+}
+
+fn wayland_session() -> bool {
+    env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") || env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn current_desktop() -> Desktop {
@@ -58,6 +74,16 @@ const LXDE_MODES: [&str; 5] = ["crop", "fit", "stretch", "center", "screen"];
 const SWAY_MODES: [&str; 5] = ["fill", "fit", "stretch", "center", "fill"];
 /// feh with --no-xinerama treats all monitors as one picture, which is span.
 const FEH_ARGS: [&[&str]; 5] = [&["--bg-fill"], &["--bg-max"], &["--bg-scale"], &["--bg-center"], &["--bg-fill", "--no-xinerama"]];
+/// xwallpaper: one mode flag, then the file. --zoom fills, --maximize fits.
+const XWALLPAPER_MODES: [&str; 5] = ["--zoom", "--maximize", "--stretch", "--center", "--zoom"];
+/// nitrogen --set-*: zoom-fill fills, zoom fits.
+const NITROGEN_MODES: [&str; 5] = ["--set-zoom-fill", "--set-zoom", "--set-scaled", "--set-centered", "--set-zoom-fill"];
+/// swww img --resize: crop fills, fit fits, no centres (swww can't stretch, so fill).
+const SWWW_RESIZE: [&str; 5] = ["crop", "fit", "crop", "no", "crop"];
+/// hyprpaper fit prefixes (hyprpaper 0.7+): "" covers.
+const HYPRPAPER_FIT: [&str; 5] = ["", "contain:", "", "", ""];
+/// COSMIC scaling_mode.
+const COSMIC_MODES: [&str; 5] = ["Zoom", "Fit((0.0, 0.0, 0.0))", "Stretch", "Fit((0.0, 0.0, 0.0))", "Zoom"];
 
 /// Set the desktop wallpaper with the desktop's own tool. True if it worked.
 ///
@@ -78,13 +104,15 @@ pub fn set_wallpaper(image: &Path, fit: &str) -> bool {
         Desktop::Kde => kde(&file, &uri, i),
         Desktop::Lxqt => run("pcmanfm-qt", &["--set-wallpaper", &file, &format!("--wallpaper-mode={}", LXQT_MODES[i])]),
         Desktop::Lxde => run("pcmanfm", &["--set-wallpaper", &file, &format!("--wallpaper-mode={}", LXDE_MODES[i])]),
-        Desktop::Sway => run("swaymsg", &["output", "*", "bg", &sway_path(&file), SWAY_MODES[i]]),
-        Desktop::Other => {
-            // feh draws on the X root window, which nobody sees in a Wayland session.
-            let mut args = FEH_ARGS[i].to_vec();
-            args.push(&file);
-            env::var("XDG_SESSION_TYPE").map_or(true, |t| t != "wayland") && run("feh", &args)
-        }
+        Desktop::Sway => run("swaymsg", &["output", "*", "bg", &sway_path(&file), SWAY_MODES[i]]) || wayland_helper(&file, i),
+        Desktop::Hyprland => hyprpaper(&file, i) || wayland_helper(&file, i),
+        Desktop::Cosmic => cosmic(&path, i),
+        Desktop::Deepin => deepin(&uri) || gnome_like("org.gnome.desktop.background", &uri, i, false),
+        Desktop::Wlroots => wayland_helper(&file, i),
+        // Unknown desktop: in a Wayland session only a Wayland helper can show anything; on X11
+        // the root-window tools work with any window manager (i3, Openbox, bspwm, awesome...).
+        Desktop::Other if wayland_session() => wayland_helper(&file, i),
+        Desktop::Other => x11_root(&file, i),
     };
     if !ok {
         let name = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
@@ -144,6 +172,113 @@ fn kde_script(uri: &str, fill_mode: u8) -> String {
          d.wallpaperPlugin = 'org.kde.image'; d.currentConfigGroup = ['Wallpaper', 'org.kde.image', 'General']; \
          d.writeConfig('Image', '{uri}'); d.writeConfig('FillMode', {fill_mode}); }}"
     )
+}
+
+/// Hyprland's own wallpaper daemon, if it's running: load the picture, show it on every
+/// monitor, then drop the pictures no longer shown.
+fn hyprpaper(file: &str, i: usize) -> bool {
+    if !run("hyprctl", &["hyprpaper", "listloaded"]) {
+        return false;
+    }
+    run("hyprctl", &["hyprpaper", "preload", file]);
+    let ok = run("hyprctl", &["hyprpaper", "wallpaper", &format!(",{}{file}", HYPRPAPER_FIT[i])])
+        || run("hyprctl", &["hyprpaper", "wallpaper", &format!(",{file}")]);
+    if ok {
+        run("hyprctl", &["hyprpaper", "unload", "unused"]);
+    }
+    ok
+}
+
+/// Wallpaper helpers that work on any wlroots-style Wayland compositor: swww (with a fade) if
+/// its daemon is running, else swaybg, which this app keeps running itself.
+fn wayland_helper(file: &str, i: usize) -> bool {
+    if run("swww", &["query"]) {
+        return run("swww", &["img", file, "--resize", SWWW_RESIZE[i], "--transition-type", "fade", "--transition-duration", "1.5"]);
+    }
+    swaybg(file, SWAY_MODES[i])
+}
+
+/// Start swaybg with the new picture, then stop the one this app started before (its PID is
+/// kept in the data folder, so this works across restarts and updates). swaybg is left running
+/// when the app quits, so the wallpaper stays.
+fn swaybg(file: &str, mode: &str) -> bool {
+    let child = Command::new("swaybg")
+        .args(["-o", "*", "-i", file, "-m", mode])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    // swaybg exits straight away if it can't reach the compositor.
+    thread::sleep(Duration::from_millis(400));
+    if let Ok(Some(_)) = child.try_wait() {
+        return false;
+    }
+    let pid_file = crate::paths::data_dir().join("swaybg.pid");
+    if let Some(old) = fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        let is_swaybg = fs::read(format!("/proc/{old}/comm")).is_ok_and(|c| c.starts_with(b"swaybg"));
+        if old != child.id() && is_swaybg {
+            thread::sleep(Duration::from_millis(300));
+            _ = Command::new("kill").arg(old.to_string()).status();
+        }
+    }
+    let _ = fs::write(&pid_file, child.id().to_string());
+    // Reap it whenever it ends, so it never lingers as a zombie of this process.
+    thread::spawn(move || child.wait());
+    true
+}
+
+/// X11 with a plain window manager: draw on the root window with whichever tool is installed.
+fn x11_root(file: &str, i: usize) -> bool {
+    let mut feh = FEH_ARGS[i].to_vec();
+    feh.push(file);
+    // xwallpaper first: feh can exit with success without setting anything (seen on Xvfb).
+    run("xwallpaper", &[XWALLPAPER_MODES[i], file])
+        || run("feh", &feh)
+        || run("nitrogen", &[NITROGEN_MODES[i], "--save", file])
+        || run("hsetroot", &[if i == 1 { "-full" } else { "-fill" }, file])
+        || run("xsetbg", &[file])
+}
+
+/// COSMIC: cosmic-bg watches its config, so writing the "all displays" entry is enough.
+fn cosmic(path: &Path, i: usize) -> bool {
+    let Some(dir) = config_home().map(|c| c.join("cosmic/com.system76.CosmicBackground/v1")) else { return false };
+    let write = || -> io::Result<()> {
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("same-on-all"), "true")?;
+        fs::write(dir.join("all"), cosmic_entry(path, i))
+    };
+    match write() {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("Couldn't write the COSMIC background settings: {e}");
+            false
+        }
+    }
+}
+
+fn cosmic_entry(path: &Path, i: usize) -> String {
+    let p = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "(\n    output: \"all\",\n    source: Path(\"{p}\"),\n    filter_by_theme: false,\n    rotation_frequency: 300,\n    \
+         filter_method: Lanczos,\n    scaling_mode: {},\n    sampling_method: Alphanumeric,\n)",
+        COSMIC_MODES[i]
+    )
+}
+
+/// Deepin (DDE): its appearance service, under its newer (DDE 23) or older name.
+fn deepin(uri: &str) -> bool {
+    run("dbus-send", &["--session", "--print-reply", "--dest=org.deepin.dde.Appearance1", "/org/deepin/dde/Appearance1", "org.deepin.dde.Appearance1.Set", "string:background", &format!("string:{uri}")])
+        || run("dbus-send", &["--session", "--print-reply", "--dest=com.deepin.daemon.Appearance", "/com/deepin/daemon/Appearance", "com.deepin.daemon.Appearance.Set", "string:background", &format!("string:{uri}")])
+}
+
+/// $XDG_CONFIG_HOME, else ~/.config.
+fn config_home() -> Option<PathBuf> {
+    let config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    config.or_else(|| env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".config")))
 }
 
 /// Quote a path for `swaymsg output * bg`. Sway splits the command at unquoted spaces, strips
@@ -218,9 +353,7 @@ pub fn set_run_at_startup(enabled: bool) {
 
 /// $XDG_CONFIG_HOME/autostart/bing-dynamic-desktop.desktop, else under ~/.config.
 fn autostart_file() -> Option<PathBuf> {
-    let config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    let config = config.or_else(|| env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("autostart").join("bing-dynamic-desktop.desktop"))
+    Some(config_home()?.join("autostart").join("bing-dynamic-desktop.desktop"))
 }
 
 /// What to start at login: the AppImage when running from one, else this executable.
@@ -237,7 +370,49 @@ fn desktop_entry(exe: &str) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Bing Dynamic Desktop\n\
          Comment=Daily Bing wallpaper, re-lit for every time of day\n\
-         Exec={} --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+         Exec={} --background\nIcon={ICON_NAME}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exec_quote(exe)
+    )
+}
+
+const ICON_NAME: &str = "bing-dynamic-desktop";
+
+/// The app-menu entry (GNOME's Activities, KDE's launcher, XFCE's Whisker menu...), with the
+/// sun icon. Opening it opens the window. Rewritten only when it changes (the app moved).
+pub fn install_menu_entry() {
+    let Some(data) = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local/share")))
+    else {
+        return;
+    };
+    let Some(exe) = app_path() else { return };
+    let icon = data.join("icons/hicolor/256x256/apps").join(format!("{ICON_NAME}.png"));
+    if !icon.exists() {
+        let size = 256;
+        let img = image::RgbaImage::from_raw(size, size, crate::sun_icon::sun_rgba(size));
+        if let Some(img) = img {
+            let _ = icon.parent().map(fs::create_dir_all);
+            if let Err(e) = img.save(&icon) {
+                log::warn!("Couldn't save the menu icon: {e}");
+            }
+        }
+    }
+    let file = data.join("applications").join(format!("{ICON_NAME}.desktop"));
+    let entry = menu_entry(&exe);
+    if fs::read_to_string(&file).ok().as_deref() != Some(entry.as_str()) {
+        let _ = file.parent().map(fs::create_dir_all);
+        if let Err(e) = fs::write(&file, entry) {
+            log::warn!("Couldn't add the app-menu entry: {e}");
+        }
+    }
+}
+
+fn menu_entry(exe: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Bing Dynamic Desktop\n\
+         Comment=Daily Bing wallpaper, re-lit for every time of day\n\
+         Exec={}\nIcon={ICON_NAME}\nTerminal=false\nCategories=Utility;GTK;\n\
+         StartupWMClass=bing-dynamic-desktop\nKeywords=wallpaper;background;bing;dynamic;\n",
         exec_quote(exe)
     )
 }
@@ -390,7 +565,9 @@ mod tests {
             ("Pantheon", "", Gnome), ("X-Cinnamon", "cinnamon", Cinnamon), ("MATE", "", Mate), ("XFCE", "xubuntu", Xfce),
             ("KDE", "plasma", Kde), ("LXQt", "Lubuntu", Lxqt), ("LXDE-pi-wayfire", "", Lxde), ("sway", "", Sway),
             ("", "mate", Mate), ("", "plasmawayland", Kde), ("", "xubuntu", Xfce), ("", "/usr/share/xsessions/gnome", Gnome),
-            ("Hyprland", "hyprland", Other), ("", "", Other),
+            ("Hyprland", "hyprland", Hyprland), ("COSMIC", "cosmic", Cosmic), ("Deepin", "", Deepin), ("DDE", "", Deepin),
+            ("river", "", Wlroots), ("wayfire", "", Wlroots), ("niri", "", Wlroots), ("labwc:wlroots", "", Wlroots),
+            ("GNOME-Flashback:GNOME", "", Gnome), ("", "i3", Other), ("hidden", "", Other), ("", "", Other),
         ];
         for (current, session, want) in cases {
             assert_eq!(detect(current, session), want, "{current:?} / {session:?}");
@@ -413,6 +590,14 @@ mod tests {
             assert_eq!(got, (gnome, xfce, kde, lxqt, lxde, sway, feh), "{fit}");
         }
         assert_eq!(fit_index("something else"), fit_index("fill"));
+    }
+
+    #[test]
+    fn writes_cosmic_entries() {
+        let e = cosmic_entry(Path::new(r#"/home/a "b"/x.jpg"#), 0);
+        assert!(e.contains(r#"source: Path("/home/a \"b\"/x.jpg"),"#), "{e}");
+        assert!(e.contains("scaling_mode: Zoom,"));
+        assert!(cosmic_entry(Path::new("/x.jpg"), 1).contains("scaling_mode: Fit((0.0, 0.0, 0.0)),"));
     }
 
     #[test]
@@ -440,6 +625,8 @@ mod tests {
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\nName=Bing Dynamic Desktop\n"));
         assert!(entry.contains("\nExec=\"/opt/My Apps/bdd\" --background\n"));
         assert!(entry.ends_with("\nX-GNOME-Autostart-enabled=true\n"));
+        let menu = menu_entry("/opt/bdd");
+        assert!(menu.contains("\nExec=\"/opt/bdd\"\nIcon=bing-dynamic-desktop\n"), "{menu}");
     }
 
     #[test]

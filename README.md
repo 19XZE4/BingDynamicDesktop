@@ -1,6 +1,6 @@
 # Bing Dynamic Desktop
 
-A Windows tray app that downloads Bing's image of the day, uses a local AI model to make a
+A tray app for Windows (with Mac and Linux versions) that downloads Bing's image of the day, uses a local AI model to make a
 version of it for each of 11 times of day, and switches your wallpaper as the sun moves.
 
 Midnight · Morning twilight · Sunrise · Early morning · Late morning · Noon · Afternoon ·
@@ -23,6 +23,26 @@ so the first time, right-click it and choose **Open**, then **Open** again (or r
 `xattr -dr com.apple.quarantine "/Applications/Bing Dynamic Desktop.app"`). It lives in the
 menu bar (a sun), not the Dock, and keeps its data in `~/Library/Application Support/BingDynamicDesktop`.
 The AI models are Windows-only for now, so a Mac uses colour grading.
+
+### On Linux
+
+Unzip anywhere and run `./bing-dynamic-desktop`. It adds itself to your app menu and shows a
+sun in the tray where the desktop has one (KDE, XFCE, Cinnamon, MATE, Budgie, LXQt; on GNOME
+install the AppIndicator extension, which Ubuntu has already). Without a tray, open it again
+from the app menu. Data lives in a `data` folder next to the program.
+
+You need WebKitGTK 4.1 and GTK 3 (Ubuntu/Debian: `sudo apt install libwebkit2gtk-4.1-0
+libayatana-appindicator3-1`; Fedora: `webkit2gtk4.1 libayatana-appindicator-gtk3`; Arch:
+`webkit2gtk-4.1 libayatana-appindicator`). The folder picker uses zenity or kdialog.
+
+Wallpaper works on X11 and Wayland with: GNOME (and Ubuntu, Budgie, Pantheon, Flashback), KDE
+Plasma 5/6, XFCE, Cinnamon, MATE, LXQt, LXDE, COSMIC, Deepin, Sway, Hyprland (hyprpaper),
+and other wlroots compositors such as river, Wayfire, niri and labwc (through `swww` if it's
+running, else `swaybg`). On X11 window managers (i3, Openbox, bspwm, awesome...) it uses
+`xwallpaper`, `feh`, `nitrogen` or `hsetroot`, whichever is installed. The lock screen follows
+along on GNOME, KDE and MATE (Cinnamon and XFCE lock screens show the desktop picture anyway).
+To check your desktop: `./bing-dynamic-desktop --set-wallpaper some-picture.jpg`.
+The AI models are Windows-only for now, so Linux uses colour grading.
 
 ### The main window
 
@@ -131,11 +151,13 @@ On Linux you need the WebKitGTK dev packages (`libwebkit2gtk-4.1-dev`). Tauri cr
 in `Cargo.lock` (newer tauri-macros/codegen releases don't match tauri 2.11.6).
 
 On a Mac, `packaging/macos/build.sh` builds the app for Apple Silicon and Intel and zips it as
-`dist/BingDynamicDesktop-vX.Y.Z-macos.zip`. GitHub Actions runs it on every push to `main`
-(workflow "macOS build"); the zip is under the run's **Artifacts**.
+`dist/BingDynamicDesktop-vX.Y.Z-macos.zip`, and `packaging/linux/build.sh` makes
+`dist/BingDynamicDesktop-vX.Y.Z-linux.zip`. GitHub Actions runs both on every push to `main`
+(workflows "macOS build" and "Linux build", the Linux one on Ubuntu 22.04 for older distros);
+the zips are under each run's **Artifacts**.
 
 Command-line options: `--settings`, `--background`, `--once [--force]`, `--schedule`,
-`--process-folder <dir>`.
+`--process-folder <dir>`, `--set-wallpaper <picture> [fit]`.
 
 ### Releasing
 

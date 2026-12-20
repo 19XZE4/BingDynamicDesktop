@@ -66,6 +66,22 @@ fn main() {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // Troubleshooting: set a picture as the wallpaper (and lock screen) with this desktop's
+    // method, and say whether it worked: --set-wallpaper <picture> [fill|fit|stretch|centre|span]
+    if has("--set-wallpaper") {
+        let args: Vec<String> = std::env::args().collect();
+        let i = args.iter().position(|a| a == "--set-wallpaper").unwrap();
+        let Some(pic) = args.get(i + 1) else {
+            eprintln!("usage: --set-wallpaper <picture> [fill|fit|stretch|centre|span]");
+            std::process::exit(2);
+        };
+        let fit = args.get(i + 2).map(String::as_str).unwrap_or("fill");
+        let _ = simplelog::SimpleLogger::init(LevelFilter::Info, simplelog::Config::default());
+        let ok = winsys::set_wallpaper(std::path::Path::new(pic), fit);
+        winsys::set_lock_screen(std::path::Path::new(pic));
+        println!("{}", if ok { "Wallpaper set" } else { "Couldn't set the wallpaper on this desktop" });
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     // Packaging helper (macOS .app icon): --write-icon <png> <size>
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if has("--write-icon") {
@@ -161,6 +177,10 @@ fn main() {
     }
     log::info!("Starting Bing Dynamic Desktop {}", env!("CARGO_PKG_VERSION"));
     update::cleanup();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("BDD_HOME").is_none() {
+        desktop_linux::install_menu_entry();
+    }
     let d = daemon::Daemon::new();
     #[cfg(windows)]
     tray::run(d);
