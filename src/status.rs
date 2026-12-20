@@ -44,6 +44,9 @@ pub struct Status {
     /// Answer to "Check for new picture" (e.g. "Got a new picture"), and when it came (Unix secs).
     pub check_result: String,
     pub check_at: u64,
+    /// Process id of the background app, so others (the GNOME Shell extension) can tell it's
+    /// running: status.json is rewritten at least every 20 seconds while it is.
+    pub pid: u32,
 }
 
 pub type Shared = Arc<Mutex<Status>>;
@@ -72,4 +75,19 @@ pub fn read_file() -> Status {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_is_written_and_old_files_still_read() {
+        let s = Status { pid: 4242, image_title: "Fjord".into(), ..Default::default() };
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"pid\":4242"), "{text}");
+        let old: Status = serde_json::from_str(r#"{"activity":"Idle","busy":false}"#).unwrap();
+        assert_eq!(old.pid, 0);
+        assert_eq!(old.activity, "Idle");
+    }
 }

@@ -55,7 +55,10 @@ impl Daemon {
             pipeline::migrate_day(&day);
         }
         let status = status::new_shared();
-        status::update(&status, |s| s.version = env!("CARGO_PKG_VERSION").into());
+        status::update(&status, |s| {
+            s.version = env!("CARGO_PKG_VERSION").into();
+            s.pid = std::process::id();
+        });
         Self {
             config_mtime: mtime(&paths::config_file()),
             cfg,

@@ -1,0 +1,24 @@
+/* Bing Dynamic Desktop top-bar menu */
+.bdd-phase {
+  font-weight: bold;
+}
+
+.bdd-dim {
+  font-size: 0.9em;
+}
+
+.bdd-progress-track {
+  height: 4px;
+  border-radius: 2px;
+  background-color: rgba(127, 127, 127, 0.35);
+}
+
+.bdd-progress-fill {
+  height: 4px;
+  border-radius: 2px;
+  background-color: #3584e4;
+}
+
+.bdd-info {
+  max-width: 22em;
+}

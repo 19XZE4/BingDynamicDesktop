@@ -1,6 +1,6 @@
 # Builds Windows, macOS and Linux on every push to main. When Cargo.toml's version has no
 # release yet (no vX.Y.Z tag), it also tags that commit and publishes the GitHub release with
-# all three zips, which is what the app's "Check for updates" reads. Release text comes from
+# all three zips (plus the GNOME Shell extension's zip), which is what the app's "Check for updates" reads. Release text comes from
 # release-notes/vX.Y.Z.md if it exists, else GitHub's list of changes.
 name: Build and release
 
@@ -109,8 +109,24 @@ jobs:
           path: dist/*-macos.zip
           if-no-files-found: error
 
+  # The GNOME Shell extension (gnome-extension/), zipped for extensions.gnome.org. Its name has
+  # no "-linux"/"-windows"/"-macos", so the app's updater ignores it.
+  gnome-extension:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the JavaScript
+        run: for f in gnome-extension/*.js; do node --input-type=module --check < "$f"; done
+      - run: packaging/gnome/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gnome-extension
+          path: dist/*.shell-extension.zip
+          if-no-files-found: error
+
   release:
-    needs: [version, windows, linux, macos]
+    needs: [version, windows, linux, macos, gnome-extension]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:

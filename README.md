@@ -29,7 +29,7 @@ how much memory the Mac has (about two thirds of it can go to the GPU). Intel Ma
 
 Unzip anywhere and run `./bing-dynamic-desktop`. It adds itself to your app menu and shows a
 sun in the tray where the desktop has one (KDE, XFCE, Cinnamon, MATE, Budgie, LXQt; on GNOME
-install the AppIndicator extension, which Ubuntu has already). Without a tray, open it again
+install the AppIndicator extension, which Ubuntu has already, or the app's own [GNOME extension](#gnome-extension)). Without a tray, open it again
 from the app menu. Data lives in a `data` folder next to the program.
 
 You need WebKitGTK 4.1 and GTK 3 (Ubuntu/Debian: `sudo apt install libwebkit2gtk-4.1-0
@@ -48,6 +48,28 @@ need the Vulkan loader and your GPU's Vulkan driver (Ubuntu/Debian: `libvulkan1 
 Fedora: `vulkan-loader mesa-vulkan-drivers`, Arch: `vulkan-icd-loader` plus `vulkan-radeon` or
 `vulkan-intel`; NVIDIA's own driver includes it). `vulkaninfo` (from `vulkan-tools`) helps it
 name your card; AMD VRAM is read from `/sys`.
+
+### GNOME extension
+
+On GNOME there's also a top-bar menu (a sun) as a GNOME Shell extension, for GNOME 45 to 49.
+It shows the time of day and when it changes, today's picture, a progress line while the
+pictures are being made, and has *Open Bing Dynamic Desktop*, *Make today's set again*, *Back
+to live time*, *Check for new picture* and, when the app isn't running, *Start the app*.
+
+* **From extensions.gnome.org** (once it's published): search for "Bing Dynamic Desktop" at
+  <https://extensions.gnome.org/> or in the *Extension Manager* app, and switch it on.
+* **By hand:** download `bing-dynamic-desktop@19xze4.github.io.shell-extension.zip` from the
+  release, run `gnome-extensions install --force bing-dynamic-desktop@19xze4.github.io.shell-extension.zip`,
+  log out and back in (on X11, Alt+F2 then `r` is enough), then
+  `gnome-extensions enable bing-dynamic-desktop@19xze4.github.io`.
+
+The extension is a separate, GPL-2.0-or-later program (in `gnome-extension/`) that only reads
+the app's `status.json` and writes requests to its `command.txt`. It finds the app from the
+app-menu entry the app adds the first time it runs
+(`~/.local/share/applications/bing-dynamic-desktop.desktop`), and the data in the `data`
+folder next to the program, else `~/.local/share/BingDynamicDesktop`. If the app lives
+somewhere else, set the program and data folder in the extension's settings. The extension
+itself still needs the app; it doesn't replace it.
 
 ### The main window
 
@@ -181,6 +203,17 @@ so `Cargo.lock` follows, optionally write `release-notes/vX.Y.Z.md`, commit and 
 
 The zips can also be built by hand with `packaging/windows/build.sh` (cross-compiles on Linux
 with mingw-w64), `packaging/linux/build.sh` and `packaging/macos/build.sh` (on a Mac).
+
+The release also carries the GNOME extension's zip, built by `packaging/gnome/build.sh`
+(`dist/bing-dynamic-desktop@19xze4.github.io.shell-extension.zip`; its name has no `-linux`, so
+the app's updater ignores it). Bump `version-name` in `gnome-extension/metadata.json` when the
+extension changes.
+
+**Publishing the extension:** sign in at <https://extensions.gnome.org/> (make an account the
+first time), choose **Upload** (<https://extensions.gnome.org/upload/>), pick the
+`.shell-extension.zip` from the release, accept the licence terms and send it. A volunteer
+reviews it, usually within a few days; after that it shows up in search and in Extension
+Manager. Each new version is uploaded the same way.
 
 ## Licence
 

@@ -1,0 +1,8 @@
+{
+  "uuid": "bing-dynamic-desktop@19xze4.github.io",
+  "name": "Bing Dynamic Desktop",
+  "description": "Top-bar menu for the Bing Dynamic Desktop app, which re-makes the daily Bing wallpaper for 11 times of day and switches them with the sun. Shows the current time of day, today's picture and its progress, and lets you open the app, remake today's set, go back to live time or check for a new picture.\n\nNeeds the Bing Dynamic Desktop app (free download from the project page); this extension only talks to it.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/19XZE4/BingDynamicDesktop",
+  "version-name": "1.0"
+}
