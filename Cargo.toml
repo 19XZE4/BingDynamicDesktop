@@ -1,6 +1,6 @@
 [package]
 name = "bing-dynamic-desktop"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 description = "Daily Bing wallpaper, re-lit by a local AI model for every time of day, switched by the sun."
 license-file = "LICENSE"
