@@ -177,13 +177,44 @@ fn extract_program(zip_path: &Path, dest: &Path, binary: &str) -> Result<bool> {
         let Some(name) = entry.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) else {
             continue;
         };
-        if name.eq_ignore_ascii_case(binary) || name.eq_ignore_ascii_case("WebView2Loader.dll") {
+        if name.eq_ignore_ascii_case("WebView2Loader.dll") {
+            // A loader DLL built for another CPU stops the app from starting at all (0xc000007b),
+            // so keep the one that's already installed rather than swap in a wrong one.
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+            if pe_machine(&bytes) != Some(NATIVE_PE_MACHINE) {
+                log::warn!("The update's WebView2Loader.dll is for another CPU; keeping the current one");
+                continue;
+            }
+            std::fs::write(dest.join(&name), &bytes)?;
+        } else if name.eq_ignore_ascii_case(binary) {
             let mut f = std::fs::File::create(dest.join(&name))?;
             std::io::copy(&mut entry, &mut f)?;
-            found |= name.eq_ignore_ascii_case(binary);
+            found = true;
         }
     }
     Ok(found)
+}
+
+/// The PE "Machine" value for the CPU this build runs on.
+const NATIVE_PE_MACHINE: u16 = if cfg!(target_arch = "aarch64") {
+    0xAA64
+} else if cfg!(target_arch = "x86") {
+    0x014C
+} else {
+    0x8664
+};
+
+/// The CPU a Windows PE file (exe/dll) was built for, or None if it isn't one.
+fn pe_machine(bytes: &[u8]) -> Option<u16> {
+    if bytes.get(0..2)? != b"MZ" {
+        return None;
+    }
+    let off = u32::from_le_bytes(bytes.get(0x3C..0x40)?.try_into().ok()?) as usize;
+    if bytes.get(off..off + 4)? != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(bytes.get(off + 4..off + 6)?.try_into().ok()?))
 }
 
 /// What `install` changed, so it can be undone if the new version won't start.
@@ -340,6 +371,23 @@ pub fn relaunch(exe: &Path, window_too: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pe_machine_reads_cpu() {
+        // Minimal PE headers: "MZ", e_lfanew at 0x3C, then "PE\0\0" + machine.
+        let pe = |machine: u16| {
+            let mut b = vec![0u8; 0x48];
+            b[0..2].copy_from_slice(b"MZ");
+            b[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            b[0x40..0x44].copy_from_slice(b"PE\0\0");
+            b[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+            b
+        };
+        assert_eq!(pe_machine(&pe(0x8664)), Some(0x8664));
+        assert_eq!(pe_machine(&pe(0x014C)), Some(0x014C));
+        assert_eq!(pe_machine(b"not a dll"), None);
+        assert_eq!(pe_machine(&pe(0x8664)[..0x44]), None);
+    }
 
     #[test]
     fn versions() {
