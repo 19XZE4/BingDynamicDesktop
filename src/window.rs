@@ -145,8 +145,8 @@ fn snapshot() -> Snapshot {
         images_dir: paths::images_dir().display().to_string(),
         tiers: engine::TIERS
             .iter()
-            // The AI engine download is only set up for Windows so far.
-            .filter(|t| cfg!(windows) || t.key == "basic")
+            // AI tiers wherever there's an engine build for this OS and processor.
+            .filter(|t| engine::engine_supported() || t.key == "basic")
             .map(|t| TierRow { key: t.key, label: t.label, gb: engine::download_gb(t), installed: engine::tier_installed(t) })
             .collect(),
         hw: HW.get().map(|h| HwInfo { name: h.gpu_name.clone(), vram: h.vram_gb, recommended: hardware::recommend_tier(h) }),

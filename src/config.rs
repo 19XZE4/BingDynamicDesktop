@@ -37,7 +37,7 @@ pub struct Config {
     // --- AI model -----------------------------------------------------------
     /// basic | light | balanced | quality ("auto" picks one for the hardware)
     pub model_tier: String,
-    /// auto | cuda | vulkan | cpu
+    /// auto | cuda | vulkan | metal | cpu (one with no build for this OS falls back to the nearest)
     pub backend: String,
     /// Put the original's full-resolution detail back after the AI edit.
     pub detail_restore: bool,

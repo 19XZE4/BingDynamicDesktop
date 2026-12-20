@@ -22,7 +22,8 @@ Unzip and drag **Bing Dynamic Desktop.app** to Applications. The app isn't notar
 so the first time, right-click it and choose **Open**, then **Open** again (or run
 `xattr -dr com.apple.quarantine "/Applications/Bing Dynamic Desktop.app"`). It lives in the
 menu bar (a sun), not the Dock, and keeps its data in `~/Library/Application Support/BingDynamicDesktop`.
-The AI models are Windows-only for now, so a Mac uses colour grading.
+The AI models run on Apple Silicon (M1 and later) through Metal; the recommended one depends on
+how much memory the Mac has (about two thirds of it can go to the GPU). Intel Macs use colour grading.
 
 ### On Linux
 
@@ -42,7 +43,11 @@ running, else `swaybg`). On X11 window managers (i3, Openbox, bspwm, awesome...)
 `xwallpaper`, `feh`, `nitrogen` or `hsetroot`, whichever is installed. The lock screen follows
 along on GNOME, KDE and MATE (Cinnamon and XFCE lock screens show the desktop picture anyway).
 To check your desktop: `./bing-dynamic-desktop --set-wallpaper some-picture.jpg`.
-The AI models are Windows-only for now, so Linux uses colour grading.
+The AI models run on x86_64 Linux through Vulkan, on NVIDIA, AMD and Intel graphics alike: you
+need the Vulkan loader and your GPU's Vulkan driver (Ubuntu/Debian: `libvulkan1 mesa-vulkan-drivers`,
+Fedora: `vulkan-loader mesa-vulkan-drivers`, Arch: `vulkan-icd-loader` plus `vulkan-radeon` or
+`vulkan-intel`; NVIDIA's own driver includes it). `vulkaninfo` (from `vulkan-tools`) helps it
+name your card; AMD VRAM is read from `/sys`.
 
 ### The main window
 
@@ -107,7 +112,11 @@ typical 07:00 sunrise / 17:30 sunset day is used.
 | Balanced | 8–12 GB VRAM | Kontext Q4_K_M + T5 Q5, 1 MP | ~12 GB |
 | Quality | 16 GB+ VRAM | Kontext Q8_0 + T5 Q8, 1 MP | ~19 GB |
 
-NVIDIA cards use the CUDA build, AMD/Intel use Vulkan. If the AI step fails, that day falls
+On Windows NVIDIA cards use the CUDA build and AMD/Intel use Vulkan; on Linux every GPU uses
+Vulkan (stable-diffusion.cpp has no Linux CUDA download); on Apple Silicon Macs it's Metal, with
+about 65% of unified memory counted as VRAM. Engine downloads are checked against a pinned SHA-256
+on Windows and against the SHA-256 GitHub records for the release asset on Mac and Linux.
+If the AI step fails, that day falls
 back to colour grading and the error shows under the timeline. FLUX.1 [dev] weights are
 under a non-commercial licence.
 

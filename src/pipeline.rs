@@ -89,13 +89,12 @@ pub fn resolve(cfg: &Config, hw: &hardware::Hardware) -> (&'static str, &'static
     } else {
         engine::tier(&cfg.model_tier).key
     };
-    let backend = match cfg.backend.as_str() {
-        "cuda" => "cuda",
-        "vulkan" => "vulkan",
-        "cpu" => "cpu",
+    let wanted = match cfg.backend.as_str() {
+        b @ ("cuda" | "vulkan" | "metal" | "cpu") => b,
         _ => hw.backend,
     };
-    (tier, backend)
+    // Only backends with an engine build for this OS (e.g. "cuda" on Linux runs as Vulkan).
+    (tier, engine::available_backend(wanted))
 }
 
 pub fn save_jpeg(img: &RgbImage, path: &Path, quality: u8) -> Result<()> {
