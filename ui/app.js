@@ -16,6 +16,53 @@ const imgUrl = (path, small, v) => {
 const win = () => (TAURI ? TAURI.window.getCurrentWindow() : null);
 
 // ---------------------------------------------------------------------------------------------
+// Low effects: where the window is drawn without a GPU (or too slowly), <html class="lowfx">
+// swaps the blurred glass for plain see-through panels and stops the endless animations
+// (index.html). Reasons: the app says there's no GPU, WebGL runs on a software rasteriser, the
+// first second of frames is slow, or the system asks for reduced motion. BDD_EFFECTS=low|full overrides all of them.
+// ---------------------------------------------------------------------------------------------
+const FX = { forced: '', noGpu: false, softGl: false, slow: false, reduced: false };
+const RM = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+FX.reduced = !!(RM && RM.matches);
+if (RM && RM.addEventListener) RM.addEventListener('change', (e) => { FX.reduced = e.matches; applyFx(); });
+const applyFx = () => {
+  const why = FX.forced ? (FX.forced === 'low' ? 'forced' : '') : FX.noGpu ? 'no-gpu' : FX.softGl ? 'software-gl' : FX.slow ? 'slow-frames' : FX.reduced ? 'reduced-motion' : '';
+  const el = document.documentElement;
+  el.classList.toggle('lowfx', !!why);
+  if (why) el.dataset.lowfx = why; else delete el.dataset.lowfx;
+};
+try {
+  const gl = document.createElement('canvas').getContext('webgl');
+  if (gl) {
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || '');
+    FX.softGl = /llvmpipe|softpipe|swiftshader|swrast|software|basic render/i.test(name);
+    const lose = gl.getExtension('WEBGL_lose_context');
+    if (lose) lose.loseContext();
+  }
+} catch (e) { /* no WebGL: say nothing */ }
+// Frame times while the first picture fades in. Only judged while the window is visible (a
+// hidden window gets few frames for other reasons); once low, it stays low until restarted.
+const probeFrames = () => {
+  if (document.visibilityState !== 'visible') return;
+  const times = [];
+  let last = 0;
+  const t0 = performance.now();
+  const tick = (t) => {
+    if (document.visibilityState !== 'visible') return;
+    if (last) times.push(t - last);
+    last = t;
+    if (t - t0 < 1500 && times.length < 90) { requestAnimationFrame(tick); return; }
+    times.sort((x, y) => x - y);
+    const median = times.length ? times[times.length >> 1] : 0;
+    // Under ~22 frames a second, or barely any frames at all.
+    if (median > 45 || times.length < 12) { FX.slow = true; applyFx(); }
+  };
+  requestAnimationFrame(tick);
+};
+applyFx();
+
+// ---------------------------------------------------------------------------------------------
 // Times of day (same order as src/phases.rs)
 // ---------------------------------------------------------------------------------------------
 const PH = [
@@ -202,6 +249,11 @@ function App() {
       // The clock moves under a pixel a second, so only redraw when something else changed or
       // a few seconds have passed (the glass bar is costly to repaint).
       s.now_min = Math.floor(s.now_min * 4) / 4;
+      if (FX.noGpu !== (s.gpu === false) || FX.forced !== (s.effects === 'auto' ? '' : s.effects || '')) {
+        FX.noGpu = s.gpu === false;
+        FX.forced = s.effects === 'auto' ? '' : s.effects || '';
+        applyFx();
+      }
       const key = JSON.stringify(s);
       if (key === lastKey.current && dirty.current === 0) return;
       lastKey.current = key;
@@ -212,9 +264,22 @@ function App() {
   useEffect(() => {
     let alive = true;
     let timer = null;
-    const loop = async () => { await poll(); if (alive) timer = setTimeout(loop, 1000); };
+    // Minimised or hidden: check less often (nothing on screen to keep current).
+    let busy = false;
+    const loop = async () => {
+      if (busy) return;
+      busy = true;
+      clearTimeout(timer);
+      await poll();
+      busy = false;
+      if (alive) timer = setTimeout(loop, document.hidden ? 5000 : 1000);
+    };
+    const shown = () => { if (!document.hidden) loop(); };
     loop();
-    return () => { alive = false; clearTimeout(timer); };
+    document.addEventListener('visibilitychange', shown);
+    // Judge the frame rate once the first page is up and its picture is fading in.
+    const probe = setTimeout(probeFrames, 400);
+    return () => { alive = false; clearTimeout(timer); clearTimeout(probe); document.removeEventListener('visibilitychange', shown); };
   }, []);
 
   // Change settings: shown at once, saved a moment later (the background app picks them up).
@@ -260,7 +325,7 @@ function App() {
 // ---------------------------------------------------------------------------------------------
 // Quick model switcher (edit mode): the installed models, each with its own remake button and,
 // while it's being made, a progress bar. Everything else about models is in Settings.
-function ModelPicker({ snap, cfg, setCfg, glass, setPage }) {
+function ModelPicker({ snap, setCfg, setPage }) {
   const [open, setOpen] = useState(false);
   const box = useRef(null);
   useEffect(() => {
@@ -275,26 +340,25 @@ function ModelPicker({ snap, cfg, setCfg, glass, setPage }) {
   const nameOf = (k) => (TIER_INFO[k] || {}).name || k;
   const shown = snap.shown_tier;
   const installed = snap.tiers.filter((t) => t.installed);
-  const pill = 'display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer';
   return html`<div ref=${box} style="position: relative">
-    <button class="pill" aria-haspopup="listbox" aria-expanded=${open} onClick=${() => setOpen(!open)} title="Switch the AI model" style="${pill}; ${glass}">
+    <button class="btn glass" aria-haspopup="listbox" aria-expanded=${open} onClick=${() => setOpen(!open)} title="Switch the AI model">
       <${Icon} d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5" size="13" sw="2" />${nameOf(shown)}
       <${Icon} d=${open ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} size="12" sw="2.4" />
     </button>
-    ${open ? html`<div role="listbox" aria-label="AI model" style="position: absolute; z-index: 9; right: 0; bottom: calc(100% + 8px); width: 270px; padding: 4px; border-radius: 10px; background: rgba(16,19,28,0.96); backdrop-filter: blur(18px) saturate(1.2); border: 1px solid rgba(255,255,255,0.22); box-shadow: 0 14px 36px rgba(0,0,0,0.5)">
+    ${open ? html`<div role="listbox" aria-label="AI model" class="pop" style="position: absolute; z-index: 9; right: 0; bottom: calc(100% + 8px); width: 270px; padding: 4px; border-radius: var(--r-md); background: rgba(16,19,28,0.96)">
       ${installed.map((t) => {
         const on = t.key === shown;
         const busy = S.busy && S.making_tier === t.key;
-        return html`<div key=${t.key} role="option" aria-selected=${on} onClick=${() => { setCfg({ model_tier: t.key }); setOpen(false); }} style="display: flex; flex-direction: column; gap: 3px; padding: 3px 6px 3px 8px; border-radius: 6px; cursor: pointer; ${on ? 'background: rgba(255,255,255,0.14)' : ''}">
+        return html`<div key=${t.key} role="option" aria-selected=${on} onClick=${() => { setCfg({ model_tier: t.key }); setOpen(false); }} class="ritem" style="display: flex; flex-direction: column; gap: 3px; padding: 4px 6px 4px 8px; border-radius: var(--r-sm); cursor: pointer; ${on ? 'background: rgba(255,255,255,0.14)' : ''}">
           <div style="display: flex; align-items: center; gap: 8px">
             <span style="width: 14px; display: inline-flex; color: #ffffff">${on ? html`<${Icon} d="M5 12l5 5 9-10" size="13" sw="3" />` : null}</span>
-            <span style="flex: 1; font: 600 12px Inter, sans-serif; color: #ffffff">${nameOf(t.key)} <span style="font-weight: 400; color: #c3cadb">${(TIER_INFO[t.key] || {}).sub || ''}</span></span>
-            <button aria-label=${`Remake today's set with ${nameOf(t.key)}`} title=${`Remake today's set with ${nameOf(t.key)} (other models' pictures stay)`} disabled=${busy} onClick=${(e) => { e.stopPropagation(); invoke('command', { cmd: `regenerate-tier ${t.key}` }); }} style="width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(255,255,255,0.08); color: #ffffff; cursor: ${busy ? 'default' : 'pointer'}; opacity: ${busy ? 0.5 : 1}"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="11" sw="2.4" /></button>
+            <span style="flex: 1; font-size: var(--fs-sm); font-weight: 600; color: #ffffff">${nameOf(t.key)} <span style="font-weight: 400; color: #c3cadb">${(TIER_INFO[t.key] || {}).sub || ''}</span></span>
+            <button aria-label=${`Remake today's set with ${nameOf(t.key)}`} title=${`Remake today's set with ${nameOf(t.key)} (other models' pictures stay)`} disabled=${busy} onClick=${(e) => { e.stopPropagation(); invoke('command', { cmd: `regenerate-tier ${t.key}` }); }} class="btn btn-icon btn-round" style="width: 24px; height: 24px; min-height: 0"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="11" sw="2.4" /></button>
           </div>
-          ${busy ? html`<div style="margin: 0 0 2px 22px; display: flex; align-items: center; gap: 8px"><div style="flex: 1; height: 4px; border-radius: 3px; background: rgba(255,255,255,0.15); overflow: hidden"><div style="height: 100%; border-radius: 3px; background: linear-gradient(90deg, #7fb2ff, #c4dcff); transition: width 0.4s linear; width: ${Math.round(Math.max(0.03, S.progress || 0) * 100)}%"></div></div><span style="font-size: 11px; color: #c3cadb; white-space: nowrap">${Math.round((S.progress || 0) * 100)}%</span></div>` : null}
+          ${busy ? html`<div style="margin: 0 0 2px 22px; display: flex; align-items: center; gap: 8px"><div style="flex: 1; height: 4px; border-radius: 3px; background: rgba(255,255,255,0.15); overflow: hidden"><div style="height: 100%; border-radius: 3px; background: linear-gradient(90deg, #7fb2ff, #c4dcff); transition: width 0.4s linear; width: ${Math.round(Math.max(0.03, S.progress || 0) * 100)}%"></div></div><span style="font-size: var(--fs-xs); color: #c3cadb; white-space: nowrap">${Math.round((S.progress || 0) * 100)}%</span></div>` : null}
         </div>`;
       })}
-      <button onClick=${() => { setOpen(false); setPage('settings'); }} style="width: 100%; margin-top: 2px; padding: 5px 8px; border: 0; border-top: 1px solid rgba(255,255,255,0.12); background: transparent; color: #b9c8ff; font: 500 12px Inter, sans-serif; text-align: left; cursor: pointer">All models and downloads in Settings…</button>
+      <button class="btn btn-plain" onClick=${() => { setOpen(false); setPage('settings'); }} style="width: 100%; margin-top: 4px; justify-content: flex-start; border: 0; border-top: 1px solid rgba(255,255,255,0.12); border-radius: 0 0 var(--r-sm) var(--r-sm); color: #b9c8ff">All models and downloads in Settings…</button>
     </div>` : null}
   </div>`;
 }
@@ -594,7 +658,6 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const restoreList = removed.slice().sort((x, y) => x - y);
   const rangeEnd = idx === 0 && selMin < b[0] ? ends[0] : ends[idx];
 
-  const glass = 'background: rgba(10,12,18,0.4); backdrop-filter: blur(8px)';
   return html`
   <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: Inter, system-ui, sans-serif">
     <div style="position: absolute; inset: 0; background: ${p.sky}; transition: background 1.1s"></div>
@@ -616,10 +679,10 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       </div>
       <div style="font-size: 44px; font-weight: 700; line-height: 1.1; margin-top: 6px">${p.label}</div>
       <div style="font-size: 15px; color: #ffffff; margin-top: 4px">${T(`${hhmm(starts[idx])} – ${hhmm(rangeEnd)}`)}</div>
-      ${dayI !== 0 ? html`<button onClick=${() => set({ dayKey: undefined })} style="margin-top: 10px; padding: 7px 14px; min-height: 34px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(10,12,18,0.55); backdrop-filter: blur(8px); color: #ffffff; font: 600 13px Inter, sans-serif; cursor: pointer; text-shadow: none">Back to today's image</button>` : null}
+      ${dayI !== 0 ? html`<button class="btn btn-pill glass" onClick=${() => set({ dayKey: undefined })} style="margin-top: 10px; text-shadow: none">Back to today's image</button>` : null}
     </div>
-    <div class="hz" style="position: absolute; left: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; padding-left: 24px; box-sizing: border-box"><button class="arr" aria-label="Previous wallpaper" onClick=${() => step(-1)} style="width: 60px; height: 60px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; cursor: pointer; display: flex; align-items: center; justify-content: center"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></button></div>
-    <div class="hz" style="position: absolute; right: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; justify-content: flex-end; padding-right: 24px; box-sizing: border-box"><button class="arr" aria-label="Next wallpaper" onClick=${() => step(1)} style="width: 60px; height: 60px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; cursor: pointer; display: flex; align-items: center; justify-content: center"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg></button></div>
+    <div class="hz" style="position: absolute; left: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; padding-left: 24px; box-sizing: border-box"><button class="arr btn btn-icon btn-round glass" aria-label="Previous wallpaper" onClick=${() => step(-1)} style="width: 60px; height: 60px"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></button></div>
+    <div class="hz" style="position: absolute; right: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; justify-content: flex-end; padding-right: 24px; box-sizing: border-box"><button class="arr btn btn-icon btn-round glass" aria-label="Next wallpaper" onClick=${() => step(1)} style="width: 60px; height: 60px"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg></button></div>
 
     <div style="position: absolute; left: 40px; right: 40px; bottom: 26px; display: flex; flex-direction: column">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; min-height: 34px">
@@ -628,23 +691,23 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           : html`<div style="font-size: 13px; color: #e6eaf2; text-shadow: 0 1px 3px rgba(0,0,0,0.6)">${todayLine} · drag the marker or click a time</div>`}
         <div style="display: flex; gap: 8px; align-items: center">
           ${live
-            ? html`<div style="display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px; background: rgba(10,12,18,0.6); backdrop-filter: blur(8px); font-size: 13px; font-weight: 500"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5ad38a"></span>Live · following the sun</div>`
-            : html`<button onClick=${() => set({ viewMin: null, dayKey: undefined })} class="gbtn" style="display: flex; align-items: center; gap: 8px; padding: 7px 16px; min-height: 34px; border-radius: 999px; border: 1px solid ${a.ring}99; background: linear-gradient(180deg, rgba(255,255,255,0.2), rgba(255,255,255,0.04)), ${a.acc}52; backdrop-filter: blur(12px) saturate(1.5); box-shadow: 0 4px 12px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.35); color: #ffffff; text-shadow: 0 1px 2px rgba(0,0,0,0.55); font: 600 13px Inter, sans-serif; cursor: pointer"><${Icon} d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4" size="14" sw="2.4" />Back to live time</button>`}
-          ${editing && edited ? html`<button class="gbtn" onClick=${() => { setCfg({ custom_times: [] }); set({ b: sunB, active: null, pinned: false, trash: null }); }} style="display: flex; align-items: center; gap: 8px; padding: 7px 16px; min-height: 34px; border-radius: 999px; border: 1px solid rgba(140,240,225,0.6); background: linear-gradient(180deg, rgba(255,255,255,0.2), rgba(255,255,255,0.04)), rgba(60,196,180,0.32); backdrop-filter: blur(12px) saturate(1.5); box-shadow: 0 4px 12px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.35); color: #ffffff; text-shadow: 0 1px 2px rgba(0,0,0,0.55); font: 600 13px Inter, sans-serif; cursor: pointer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path></svg>Match the sun again</button>` : null}
+            ? html`<div class="chip chip-pill glass" style="box-sizing: border-box; min-height: var(--h-md); gap: 8px; padding: 0 14px; font-size: var(--fs-md); font-weight: 500"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5ad38a"></span>Live · following the sun</div>`
+            : html`<button onClick=${() => set({ viewMin: null, dayKey: undefined })} class="btn btn-pill tint" style="--tint: ${a.acc}52; --tint-ring: ${a.ring}99"><${Icon} d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4" size="14" sw="2.4" />Back to live time</button>`}
+          ${editing && edited ? html`<button class="btn btn-pill tint" onClick=${() => { setCfg({ custom_times: [] }); set({ b: sunB, active: null, pinned: false, trash: null }); }} style="--tint: rgba(60,196,180,0.32); --tint-ring: rgba(140,240,225,0.6)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path></svg>Match the sun again</button>` : null}
           ${editing && removed.length ? html`<div class="rst" style="position: relative">
             <div class="rlist" role="menu" aria-label="Restore one time of day">
-              <div style="padding: 8px; border-radius: 14px; background: rgba(18,22,34,0.82); backdrop-filter: blur(16px) saturate(1.2); border: 1px solid rgba(255,255,255,0.22); box-shadow: 0 12px 30px rgba(0,0,0,0.45); display: flex; flex-direction: column; gap: 2px; min-width: 210px">
-                <div style="padding: 4px 8px 6px; font-size: 11px; color: #c9d0de">Restore just one</div>
-                ${restoreList.map((j) => html`<button role="menuitem" class="ritem" onClick=${(e) => { e.stopPropagation(); restoreSome([j]); }} style="display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; min-height: 36px; border: 0; border-radius: 9px; background: transparent; color: #ffffff; font: 500 13px Inter, sans-serif; cursor: pointer; text-align: left"><${Icon} d=${ICON[PH[j].key]} /><span style="flex: 1">${PH[j].label}</span><span style="font-size: 11px; color: #c9d0de">Restore</span></button>`)}
+              <div class="pop" style="padding: 4px; border-radius: var(--r-md); display: flex; flex-direction: column; gap: 2px; min-width: 210px">
+                <div style="padding: 6px 10px 4px; font-size: var(--fs-xs); color: #c9d0de">Restore just one</div>
+                ${restoreList.map((j) => html`<button role="menuitem" class="btn btn-md btn-plain" onClick=${(e) => { e.stopPropagation(); restoreSome([j]); }} style="width: 100%; justify-content: flex-start; gap: 10px; padding: 7px 10px; border: 0; text-align: left"><${Icon} d=${ICON[PH[j].key]} /><span style="flex: 1">${PH[j].label}</span><span style="font-size: var(--fs-xs); color: #c9d0de">Restore</span></button>`)}
               </div>
             </div>
-            <button title="Click to restore all, or hover to pick one" onClick=${() => restoreSome(removed)} style="display: flex; align-items: center; gap: 8px; padding: 7px 16px; min-height: 34px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.45); background: rgba(10,12,18,0.5); backdrop-filter: blur(8px); color: #ffffff; font: 600 13px Inter, sans-serif; cursor: pointer"><${Icon} d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" size="14" sw="2.4" />Restore removed times (${removed.length})</button>
+            <button class="btn btn-pill glass" title="Click to restore all, or hover to pick one" onClick=${() => restoreSome(removed)}><${Icon} d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" size="14" sw="2.4" />Restore removed times (${removed.length})</button>
           </div>` : null}
         </div>
       </div>
       <div style="display: flex; gap: 14px; align-items: flex-start">
-        <div ref=${barRef} onPointerMove=${move} onPointerUp=${up} onPointerCancel=${up} style="position: relative; flex: 1; height: 76px; touch-action: none">
-          <div style="position: absolute; left: 0; right: 0; top: 0; height: 52px; border-radius: 14px; overflow: hidden; ${bumpAnim}; background: rgba(255,255,255,0.03); backdrop-filter: blur(16px) saturate(1.35); border: 1px solid rgba(255,255,255,0.3); box-shadow: 0 10px 24px rgba(0,0,0,0.24), 0 2px 6px rgba(0,0,0,0.16)">
+        <div ref=${barRef} onPointerMove=${move} onPointerUp=${up} onPointerCancel=${up} style="position: relative; flex: 1; height: 76px; touch-action: none; contain: layout">
+          <div class="tbar" style="left: 0; right: 0; top: 0; height: 52px; ${bumpAnim}">
             ${segs.map((s) => html`<div key=${'s' + s.key} class="segw" style="position: absolute; top: 0; bottom: 0; overflow: hidden; ${barBump}; ${s.pos}; ${editing ? 'pointer-events:none' : ''}">
                 <button aria-label=${'Show ' + s.label} onClick=${s.pick} class="seg" style="position: absolute; inset: 0; border: 0; padding: 0; cursor: pointer; opacity: 0.3; background: ${s.sky}; transition: filter 0.5s; ${s.baseFx}"></button>
                 ${s.partial ? html`<div style="position: absolute; left: 0; top: 0; bottom: 0; opacity: 0.34; background: ${s.sky}; box-shadow: 2px 0 8px rgba(255,255,255,0.7); pointer-events: none; transition: width 0.6s ease; ${s.fillW}"></div>` : null}
@@ -652,75 +715,75 @@ function Overview({ snap, cfg, setCfg, setPage }) {
                 ${s.pulseAnim ? html`<div key=${'p' + pulse.n} class="pulse" style=${s.pulseAnim}></div>` : null}
               </div>`)}
             ${segs.filter((s) => s.l > 0.05 && s.l < 99.95).map((s) => html`<div key=${'t' + s.key} style="position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,0.5); pointer-events: none; ${barBump}; ${s.tick}"></div>`)}
-            <div style="position: absolute; inset: 0; pointer-events: none; border-radius: 14px; background: linear-gradient(180deg, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.07) 45%, rgba(255,255,255,0) 56%, rgba(255,255,255,0.04) 100%), url(&quot;data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E&quot;); background-blend-mode: normal, overlay; opacity: 0.6; box-shadow: inset 0 1px 0 rgba(255,255,255,0.55), inset 0 0 12px rgba(255,255,255,0.06)"></div>
+            <div class="sheen" style="background: linear-gradient(180deg, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.07) 45%, rgba(255,255,255,0) 56%, rgba(255,255,255,0.04) 100%), url(&quot;data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E&quot;); background-blend-mode: normal, overlay; opacity: 0.6; box-shadow: inset 0 1px 0 rgba(255,255,255,0.55), inset 0 0 12px rgba(255,255,255,0.06)"></div>
           </div>
-          ${segs.map((s) => html`<div key=${'l' + s.key} style="position: absolute; top: 58px; font-size: 11px; color: #e6eaf2; transform: translateX(3px); pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.6); ${barBump}; ${s.tick}">${s.time}</div>`)}
+          ${segs.map((s) => html`<div key=${'l' + s.key} style="position: absolute; top: 58px; font-size: var(--fs-xs); color: #e6eaf2; transform: translateX(3px); pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.6); ${barBump}; ${s.tick}">${s.time}</div>`)}
           ${!editing ? html`
             ${dayI === 0 ? html`<div style="position: absolute; top: -3px; height: 58px; width: 3px; margin-left: -1px; background: #ffffff; border-radius: 2px; box-shadow: 0 0 10px rgba(255,255,255,0.9); pointer-events: none; left: ${(nowM / 1440) * 100}%"></div>` : null}
-            <button class=${'mark' + (st.drag === 'sel' ? ' grabbed' : '')} aria-label="Time marker, drag to scrub through the day" onPointerDown=${(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.setPointerCapture?.(e.pointerId); set({ drag: 'sel' }); }} style="position: absolute; top: -4px; height: 60px; width: 28px; margin-left: -14px; padding: 0; border: 1.5px solid ${a.ring}b3; border-radius: 11px; background: linear-gradient(180deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.06) 48%, rgba(255,255,255,0.01) 52%, rgba(255,255,255,0.09) 100%), ${a.acc}1f; backdrop-filter: blur(6px) saturate(1.5); box-shadow: 0 0 0 1px rgba(0,0,0,0.14), 0 4px 10px rgba(0,0,0,0.22), 0 0 12px ${a.glow}, inset 0 1px 0 rgba(255,255,255,0.45); cursor: grab; touch-action: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${PH.map((q) => html`<svg key=${q.key} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -9px 0 0 -9px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.75)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${q.key === p.key ? 'opacity:1;transform:scale(1)' : 'opacity:0;transform:scale(0.35)'}"><path d=${ICON[q.key]}></path></svg>`)}</button>
-            <div key=${'pill' + (pm.n % 2)} style="position: absolute; top: -30px; transform: translateX(-50%); padding: 3px 10px; border-radius: 8px; background: linear-gradient(180deg, rgba(255,255,255,0.18), rgba(255,255,255,0.04)), ${a.acc}52; backdrop-filter: blur(12px) saturate(1.5); color: #ffffff; text-shadow: 0 1px 2px rgba(0,0,0,0.55); border: 1px solid ${a.ring}99; ${pillAnim}; font-size: 12px; font-weight: 600; white-space: nowrap; pointer-events: none; box-shadow: 0 4px 12px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.35); ${selAnim}; left: ${(selMin / 1440) * 100}%">${p.label}</div>
+            <button class=${'mark blur' + (st.drag === 'sel' ? ' grabbed' : '')} aria-label="Time marker, drag to scrub through the day" onPointerDown=${(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.setPointerCapture?.(e.pointerId); set({ drag: 'sel' }); }} style="position: absolute; top: -4px; height: 60px; width: 28px; margin-left: -14px; padding: 0; border: 1.5px solid ${a.ring}b3; border-radius: 11px; background: linear-gradient(180deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.06) 48%, rgba(255,255,255,0.01) 52%, rgba(255,255,255,0.09) 100%), ${a.acc}1f; backdrop-filter: blur(6px) saturate(1.5); box-shadow: 0 0 0 1px rgba(0,0,0,0.14), 0 4px 10px rgba(0,0,0,0.22), 0 0 12px ${a.glow}, inset 0 1px 0 rgba(255,255,255,0.45); cursor: grab; touch-action: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${PH.map((q) => html`<svg key=${q.key} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -9px 0 0 -9px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.75)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${q.key === p.key ? 'opacity:1;transform:scale(1)' : 'opacity:0;transform:scale(0.35)'}"><path d=${ICON[q.key]}></path></svg>`)}</button>
+            <div key=${'pill' + (pm.n % 2)} class="tint" style="--tint: ${a.acc}52; --tint-ring: ${a.ring}99; position: absolute; top: -30px; transform: translateX(-50%); padding: 3px 10px; border-radius: var(--r-sm); border: 1px solid var(--tint-ring); ${pillAnim}; font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; pointer-events: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${p.label}</div>
           ` : null}
           ${editing ? segs.map((s) => html`<div key=${'z' + s.key} class="zone" title=${'Right-click to remove ' + s.label} onContextMenu=${s.ctx} onClick=${() => set({ trash: null })} style="position: absolute; top: 0; height: 52px; ${s.zone}"></div>`) : null}
-          ${editing ? handles.map((hd) => html`<button key=${'h' + hd.k} class="hdl" aria-label=${hd.label} onPointerDown=${hd.down} style="position: absolute; top: -8px; width: 16px; height: 68px; margin-left: -8px; padding: 0; border-radius: 8px; border: 1px solid rgba(255,255,255,0.8); background: rgba(255,255,255,0.55); backdrop-filter: blur(10px); box-shadow: 0 4px 12px rgba(0,0,0,0.45); cursor: ew-resize; touch-action: none; display: flex; align-items: center; justify-content: center; gap: 2px; ${hd.style}"><span style="width: 2px; height: 22px; background: rgba(20,24,36,0.6); border-radius: 1px"></span><span style="width: 2px; height: 22px; background: rgba(20,24,36,0.6); border-radius: 1px"></span></button>`) : null}
-          ${showTrash ? html`<div class="trash" role="dialog" aria-label=${'Remove ' + PH[trash].label} style="position: absolute; z-index: 6; bottom: calc(100% + 52px); transform: translateX(-50%); padding: 12px 14px; border-radius: 16px; background: rgba(150,28,24,0.72); backdrop-filter: blur(16px) saturate(1.3); border: 1px solid rgba(255,160,150,0.55); box-shadow: 0 12px 30px rgba(0,0,0,0.45); white-space: nowrap; left: ${(centerOf(b, trash) / 1440) * 100}%">
+          ${editing ? handles.map((hd) => html`<button key=${'h' + hd.k} class="hdl blur" aria-label=${hd.label} onPointerDown=${hd.down} style="position: absolute; top: -8px; width: 16px; height: 68px; margin-left: -8px; padding: 0; border-radius: var(--r-sm); border: 1px solid rgba(255,255,255,0.8); background: rgba(255,255,255,0.55); backdrop-filter: blur(10px); box-shadow: 0 4px 12px rgba(0,0,0,0.45); cursor: ew-resize; touch-action: none; display: flex; align-items: center; justify-content: center; gap: 2px; ${hd.style}"><span style="width: 2px; height: 22px; background: rgba(20,24,36,0.6); border-radius: 1px"></span><span style="width: 2px; height: 22px; background: rgba(20,24,36,0.6); border-radius: 1px"></span></button>`) : null}
+          ${showTrash ? html`<div class="trash pop" role="dialog" aria-label=${'Remove ' + PH[trash].label} style="position: absolute; z-index: 6; bottom: calc(100% + 52px); transform: translateX(-50%); padding: 12px 14px; background: rgba(150,28,24,0.72); border-color: rgba(255,160,150,0.55); white-space: nowrap; left: ${(centerOf(b, trash) / 1440) * 100}%">
               <div style="position: absolute; left: 50%; top: 100%; width: 2px; height: 50px; margin-left: -1px; background: linear-gradient(180deg, rgba(255,140,130,0.8), rgba(255,140,130,0.15))"></div>
               <div style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(130,24,20,0.9); border-right: 1px solid rgba(255,160,150,0.55); border-bottom: 1px solid rgba(255,160,150,0.55)"></div>
-              <div style="font-size: 13px; color: #ffe1dc; margin-bottom: 8px">Skip <strong style="color: #ffffff">${PH[trash].label}</strong> every day?</div>
+              <div style="font-size: var(--fs-md); color: #ffe1dc; margin-bottom: 8px">Skip <strong style="color: #ffffff">${PH[trash].label}</strong> every day?</div>
               <div style="display: flex; gap: 8px">
-                <button class="rmv" onClick=${() => removeTime(trash)} style="display: flex; align-items: center; gap: 6px; padding: 7px 12px; min-height: 34px; border-radius: 8px; border: 0; background: #e5483a; color: #ffffff; font: 600 13px Inter, sans-serif; cursor: pointer"><${Icon} d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" size="16" sw="2" />Remove from timeline</button>
-                <button onClick=${() => set({ trash: null })} style="padding: 7px 12px; min-height: 34px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.4); background: transparent; color: #ffffff; font: 500 13px Inter, sans-serif; cursor: pointer">Keep</button>
+                <button class="btn btn-md btn-danger" onClick=${() => removeTime(trash)}><${Icon} d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" size="16" sw="2" />Remove from timeline</button>
+                <button class="btn btn-md btn-plain" onClick=${() => set({ trash: null })}>Keep</button>
               </div>
             </div>` : null}
-          ${balloon ? html`<div style="position: absolute; z-index: 5; bottom: calc(100% + 52px); transform: translateX(-50%); min-width: 190px; padding: 12px 16px; border-radius: 16px; pointer-events: auto; background: rgba(22,26,40,0.55); backdrop-filter: blur(18px) saturate(1.4); border: 1px solid rgba(255,255,255,0.28); box-shadow: 0 12px 30px rgba(0,0,0,0.4); ${balloon.left}">
+          ${balloon ? html`<div class="pop" style="position: absolute; z-index: 5; bottom: calc(100% + 52px); transform: translateX(-50%); min-width: 190px; padding: 12px 16px; pointer-events: auto; ${balloon.left}">
               <div style="position: absolute; left: 50%; top: 100%; width: 2px; height: 50px; margin-left: -1px; background: linear-gradient(180deg, rgba(255,255,255,0.7), rgba(255,255,255,0.2))"></div>
-              <div style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(30,34,50,0.85); border-right: 1px solid rgba(255,255,255,0.28); border-bottom: 1px solid rgba(255,255,255,0.28)"></div>
-              ${balloon.title ? html`<div style="font-size: 12px; color: #d5dae6">${balloon.title}</div>` : null}
+              <div style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(26,30,44,0.9); border-right: 1px solid var(--pop-border); border-bottom: 1px solid var(--pop-border)"></div>
+              ${balloon.title ? html`<div style="font-size: var(--fs-sm); color: #d5dae6">${balloon.title}</div>` : null}
               ${!pinned ? html`<div style="font-size: 28px; font-weight: 700; line-height: 1.2">${balloon.time}</div>` : html`
                 <div style="display: flex; gap: 8px; align-items: center; margin-top: 4px">
                   <label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="tm">Start time</label>
-                  <input id="tm" value=${st.draft || ''} onInput=${(e) => set({ draft: e.target.value })} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); applyDraft(); } if (e.key === 'Escape') set({ pinned: false, active: null }); }} inputmode="numeric" style="width: ${c12 ? 130 : 92}px; padding: 4px 8px; font: 700 24px Inter, sans-serif; color: #ffffff; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.4); border-radius: 8px" />
-                  <button onClick=${applyDraft} style="padding: 8px 12px; min-height: 38px; border-radius: 8px; border: 0; background: #ffffff; color: #141824; font: 600 13px Inter, sans-serif; cursor: pointer">Set</button>
-                  <button aria-label="Close" onClick=${() => set({ pinned: false, active: null })} style="width: 32px; height: 32px; border-radius: 8px; border: 0; background: transparent; color: #d5dae6; cursor: pointer; font-size: 18px">×</button>
+                  <input id="tm" value=${st.draft || ''} onInput=${(e) => set({ draft: e.target.value })} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); applyDraft(); } if (e.key === 'Escape') set({ pinned: false, active: null }); }} inputmode="numeric" style="box-sizing: border-box; width: ${c12 ? 130 : 92}px; height: 38px; padding: 2px 8px; font: 700 24px Inter, sans-serif; color: #ffffff; background: rgba(255,255,255,0.12); border: 1px solid var(--glass-border); border-radius: var(--r-sm)" />
+                  <button class="btn btn-md btn-solid" onClick=${applyDraft} style="min-height: 38px">Set</button>
+                  <button class="btn btn-icon btn-plain" aria-label="Close" onClick=${() => set({ pinned: false, active: null })} style="width: 32px; height: 32px; border: 0; color: #d5dae6; font-size: 18px">×</button>
                 </div>`}
-              <div style="display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; font-size: 12px; color: #d5dae6"><span>${balloon.sub}</span>
-                ${pinned ? html`<button onClick=${() => { const nb = setB(active, sunB[active]); saveTimes(nb); set({ b: nb, pinned: false, active: null }); }} style="border: 0; padding: 0; background: transparent; color: #7fe3d6; font: 500 12px Inter, sans-serif; cursor: pointer; text-decoration: underline">Match the sun</button>` : null}
+              <div style="display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; font-size: var(--fs-sm); color: #d5dae6"><span>${balloon.sub}</span>
+                ${pinned ? html`<button onClick=${() => { const nb = setB(active, sunB[active]); saveTimes(nb); set({ b: nb, pinned: false, active: null }); }} style="border: 0; padding: 0; background: transparent; color: #7fe3d6; font: 500 var(--fs-sm) Inter, sans-serif; cursor: pointer; text-decoration: underline">Match the sun</button>` : null}
               </div>
             </div>` : null}
         </div>
-        <div style="position: relative; flex: none"><button onClick=${() => set({ editing: !editing, active: null, pinned: false, drag: null, trash: null })} aria-label="Edit the times of day" title=${editing ? 'Done editing' : 'Edit the times of day'} style="flex: none; width: 52px; height: 52px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.3); ${editing ? 'background: #ffffff; color: #141824' : 'background: rgba(255,255,255,0.18); color: #ffffff'}; backdrop-filter: blur(16px); box-shadow: 0 10px 24px rgba(0,0,0,0.45); cursor: pointer; display: flex; align-items: center; justify-content: center">
+        <div style="position: relative; flex: none"><button onClick=${() => set({ editing: !editing, active: null, pinned: false, drag: null, trash: null })} aria-label="Edit the times of day" title=${editing ? 'Done editing' : 'Edit the times of day'} class="btn btn-icon side" style="width: 52px; height: 52px; ${editing ? '--btn-bg: #ffffff; --btn-bg-hover: #e9ecf3; --btn-fg: #141824' : ''}">
             ${editing ? html`<${Icon} d="M5 12l5 5 9-10" size="20" sw="2.4" />` : html`<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z"></path><path d="M13.5 6.5l4 4"></path></svg>`}
           </button>
-          <button class="gear" onClick=${() => setPage('settings')} aria-label="Settings" title="Settings" style="position: absolute; top: 60px; left: 0; width: 52px; height: 40px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.3); background: rgba(255,255,255,0.14); backdrop-filter: blur(16px); color: #ffffff; display: flex; align-items: center; justify-content: center; box-shadow: 0 8px 18px rgba(0,0,0,0.35); cursor: pointer; padding: 0"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg></button>
+          <button class="gear btn btn-icon side" onClick=${() => setPage('settings')} aria-label="Settings" title="Settings" style="position: absolute; top: 60px; left: 0; width: 52px; height: 40px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg></button>
         </div>
       </div>
       <div style="position: relative; z-index: 20; display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-top: 4px; margin-right: 66px">
-        <div style="font-size: 12px; color: #e6eaf2; text-shadow: 0 1px 2px rgba(0,0,0,0.6)">${etaText}</div>
+        <div style="font-size: var(--fs-sm); color: #e6eaf2; text-shadow: 0 1px 2px rgba(0,0,0,0.6)">${etaText}</div>
         <div style="display: flex; gap: 8px">
-          ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer">${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
+          ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="btn glass">${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
           ${editing ? html`
-          <${ModelPicker} snap=${snap} cfg=${cfg} setCfg=${setCfg} glass=${glass} setPage=${setPage} />
-          <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: ${checking ? 'default' : 'pointer'}"><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
-          ${day ? html`<button onClick=${() => invoke('command', { cmd: `regenerate-phase ${p.key} ${day.folder}` })} title=${`Makes a new ${p.label} picture for ${dayI === 0 ? 'today' : 'this day'}, keeping the others`} class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />${S.busy && S.making === p.key ? `Remaking ${p.label}…` : `Remake ${p.label}`}</button>` : null}
-          ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="pill" style="display: flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35); ${glass}; color: #ffffff; font: 500 12px Inter, sans-serif; cursor: pointer"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}`
+          <${ModelPicker} snap=${snap} setCfg=${setCfg} setPage=${setPage} />
+          <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="btn glass" aria-disabled=${checking}><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
+          ${day ? html`<button onClick=${() => invoke('command', { cmd: `regenerate-phase ${p.key} ${day.folder}` })} title=${`Makes a new ${p.label} picture for ${dayI === 0 ? 'today' : 'this day'}, keeping the others`} class="btn glass"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />${S.busy && S.making === p.key ? `Remaking ${p.label}…` : `Remake ${p.label}`}</button>` : null}
+          ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="btn glass"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}`
           : null}
         </div>
       </div>
     </div>
 
-    <div style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); backdrop-filter: blur(18px) saturate(1.2); border-bottom: 1px solid rgba(255,255,255,0.22); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transition: transform 0.35s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateY(${topOpen ? '0' : '-100%'})">
-      <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: 12px; color: #d5dae6"><span><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style="margin-right: 150px">Kept for ${cfg.keep_days} days (change in Settings)</span></div>
-      ${dayI > 0 ? html`<button class="jump" onClick=${() => set({ dayKey: undefined })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; padding: 4px 12px; min-height: 26px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.4); background: rgba(255,255,255,0.16); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
-      <button aria-label="Older wallpaper" onClick=${() => set(pickDay(Math.min(n - 1, dayI + 1)))} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; left: 20px; ${dayI < n - 1 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
-      <button aria-label="Newer wallpaper" onClick=${() => set(pickDay(dayI - 1))} style="position: absolute; top: 74px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.35); background: rgba(10,12,18,0.5); color: #ffffff; display: flex; align-items: center; justify-content: center; z-index: 2; right: 20px; ${dayI > 0 ? 'opacity:1;cursor:pointer' : 'opacity:0.3;cursor:default'}"><${Icon} d="M9 5l7 7-7 7" size="22" sw="2.2" /></button>
-      <div style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripW / 2 - ITEM_W / 2 - activeJ * PITCH}px)">
+    <div class="wkpanel" aria-hidden=${!topOpen} style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); -webkit-backdrop-filter: var(--pop-blur); backdrop-filter: var(--pop-blur); border-bottom: 1px solid var(--pop-border); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transform: translateY(${topOpen ? '0' : '-100%'}); visibility: ${topOpen ? 'visible' : 'hidden'}">
+      <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: var(--fs-sm); color: #d5dae6"><span><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style="margin-right: 150px">Kept for ${cfg.keep_days} days (change in Settings)</span></div>
+      ${dayI > 0 ? html`<button class="jump btn btn-pill btn-sm" onClick=${() => set({ dayKey: undefined })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); --btn-bg: rgba(255,255,255,0.16); --btn-bg-hover: rgba(255,255,255,0.28)">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
+      <button class="btn btn-icon btn-round" aria-label="Older wallpaper" disabled=${dayI >= n - 1} onClick=${() => set(pickDay(Math.min(n - 1, dayI + 1)))} style="position: absolute; top: 74px; width: 44px; height: 44px; z-index: 2; left: 20px; ${dayI < n - 1 ? '' : 'opacity: 0.3'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
+      <button class="btn btn-icon btn-round" aria-label="Newer wallpaper" disabled=${dayI <= 0} onClick=${() => set(pickDay(dayI - 1))} style="position: absolute; top: 74px; width: 44px; height: 44px; z-index: 2; right: 20px; ${dayI > 0 ? '' : 'opacity: 0.3'}"><${Icon} d="M9 5l7 7-7 7" size="22" sw="2.2" /></button>
+      <div class="wkstrip" style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripW / 2 - ITEM_W / 2 - activeJ * PITCH}px)">
         ${strip.map((d) => html`<button key=${d.i} onClick=${() => set(pickDay(d.i))} aria-label=${`Use ${d.date} image, ${d.title}`} style="position: absolute; top: 18px; width: 156px; padding: 0; border: 0; background: transparent; color: #ffffff; cursor: pointer; text-align: center; font-family: inherit; transform-origin: 50% 40%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.5s; ${d.place}">
-            <div style="position: relative; height: 88px; border-radius: 10px; overflow: hidden; box-shadow: 0 8px 20px rgba(0,0,0,0.5); background: ${p.sky} center/cover"><div style="position: absolute; inset: 0; background: url('${d.url}') center/cover"></div></div>
-            <div style="margin-top: 5px; font-size: 12px; font-weight: 600; transition: opacity 0.5s; ${d.cap}">${d.name}</div>
-            <div style="font-size: 10px; color: #c9d0de; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity 0.5s; ${d.cap}">${d.title}</div>
+            <div style="position: relative; height: 88px; border-radius: var(--r-md); overflow: hidden; box-shadow: 0 8px 20px rgba(0,0,0,0.5); background: ${p.sky} center/cover"><div style="position: absolute; inset: 0; background: url('${d.url}') center/cover"></div></div>
+            <div style="margin-top: 5px; font-size: var(--fs-sm); font-weight: 600; transition: opacity 0.5s; ${d.cap}">${d.name}</div>
+            <div style="font-size: var(--fs-xs); color: #c9d0de; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity 0.5s; ${d.cap}">${d.title}</div>
           </button>`)}
       </div>
     </div>
-    <button class="wk" onClick=${() => set({ top: !topOpen })} aria-expanded=${topOpen} style="position: absolute; z-index: 8; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; padding: 6px 14px; min-height: 32px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.3); background: rgba(10,12,18,0.45); backdrop-filter: blur(10px); color: #ffffff; font: 600 12px Inter, sans-serif; cursor: pointer; top: ${topOpen ? 246 : 12}px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M3 10h18M8 3v4M16 3v4"></path></svg>${topOpen ? 'Hide past week' : 'Past week'}</button>
+    <button class="wk btn btn-pill glass" onClick=${() => set({ top: !topOpen })} aria-expanded=${topOpen} style="position: absolute; z-index: 8; left: 50%; top: 12px; transform: translate(-50%, ${topOpen ? 234 : 0}px)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M3 10h18M8 3v4M16 3v4"></path></svg>${topOpen ? 'Hide past week' : 'Past week'}</button>
     <${WindowButtons} fg="#ffffff" />
     </div>
   </div>`;
@@ -759,8 +822,8 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   const s = skyStops(p);
   const light = LIGHT.includes(key);
   const vars = light
-    ? '--fg:#132033;--fg2:#3d4a60;--card:rgba(255,255,255,0.55);--cardB:rgba(255,255,255,0.75);--input:rgba(255,255,255,0.7);--inputB:rgba(19,32,51,0.25);--line:rgba(19,32,51,0.12);--link:#1d4fb8'
-    : '--fg:#f1f3f8;--fg2:#c3cadb;--card:rgba(12,16,30,0.5);--cardB:rgba(255,255,255,0.14);--input:rgba(255,255,255,0.08);--inputB:rgba(255,255,255,0.28);--line:rgba(255,255,255,0.12);--link:#b9c8ff';
+    ? '--fg:#132033;--fg2:#3d4a60;--card:rgba(255,255,255,0.55);--cardB:rgba(255,255,255,0.75);--input:rgba(255,255,255,0.7);--inputH:rgba(255,255,255,0.9);--inputB:rgba(19,32,51,0.25);--line:rgba(19,32,51,0.12);--link:#1d4fb8'
+    : '--fg:#f1f3f8;--fg2:#c3cadb;--card:rgba(12,16,30,0.5);--cardB:rgba(255,255,255,0.14);--input:rgba(255,255,255,0.08);--inputH:rgba(255,255,255,0.16);--inputB:rgba(255,255,255,0.28);--line:rgba(255,255,255,0.12);--link:#b9c8ff';
   const a = accOf(key);
   const seg = (on) => (on ? `background:${a.acc};color:${a.text};box-shadow:0 2px 10px rgba(0,0,0,0.3), inset 0 0 0 1px rgba(19,32,51,0.28)` : 'background:transparent;color:var(--fg2)');
 
@@ -853,16 +916,12 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   const setDays = (nn) => setCfg({ keep_days: Math.max(1, Math.min(365, nn)) });
   const commitDays = () => { const v = daysRef.current; if (v == null) return; setDaysDraft(null); const nn = parseInt(v, 10); if (!isNaN(nn)) setDays(nn); };
   const stepDays = (d) => { commitDays(); setCfg((c) => ({ keep_days: Math.max(1, Math.min(365, (c.keep_days || 7) + d)) })); };
-  const inputS = 'padding: 8px 10px; border-radius: 8px; border: 1px solid var(--inputB); background: var(--input); color: var(--fg); font: 400 13px Inter, sans-serif';
-  const btnS = 'padding: 8px 14px; min-height: 36px; border-radius: 8px; border: 1px solid var(--inputB); background: var(--input); color: var(--fg); font: 500 13px Inter, sans-serif; cursor: pointer';
-  const smallBtn = btnS + '; min-height: 30px; padding: 5px 10px; font-size: 12px';
-  const card = 'padding: 18px 20px; border-radius: 16px; background: var(--card); border: 1px solid var(--cardB); backdrop-filter: blur(14px); box-shadow: 0 6px 20px rgba(0,0,0,0.1); display: flex; flex-direction: column; gap: 12px';
   const check = `width: 18px; height: 18px; margin: 0; flex: none; accent-color: ${a.acc}`;
   const osName = snap.os === 'windows' ? 'Windows' : snap.os === 'macos' ? 'macOS' : 'Linux';
 
   return html`
   <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: Inter, system-ui, sans-serif">
-  <div style="position: absolute; inset: 0; color: var(--fg); transition: background 0.8s; ${vars}; background: linear-gradient(165deg, ${s[0]} 0%, ${s[1]} 55%, ${s[2]} 100%)">
+  <div class="page" style="position: absolute; inset: 0; color: var(--fg); transition: background 0.8s; ${vars}; background: linear-gradient(165deg, ${s[0]} 0%, ${s[1]} 55%, ${s[2]} 100%)">
   <${DragStrip} h=${22} />
   <div class="scroller" style="position: absolute; top: 22px; left: 0; right: 0; bottom: 0; padding: 4px 32px 30px 40px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto; overflow-x: hidden">
     <header style="display: flex; align-items: center; gap: 18px; position: relative; z-index: 7">
@@ -874,77 +933,77 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
         <div style="display: flex; flex-direction: column; gap: 6px">
           <div style="font-size: 13px; color: var(--fg2)">Make new wallpapers</div>
           <div style="display: flex; gap: 10px; align-items: center">
-            <div role="radiogroup" aria-label="When to make them" style="display: inline-flex; padding: 3px; border-radius: 10px; background: var(--input); border: 1px solid var(--inputB)">
-              <button role="radio" aria-checked=${runMode === 'asap'} onClick=${() => setCfg({ run_mode: 'asap' })} class="sq" style="padding: 7px 14px; min-height: 34px; border: 0; border-radius: 8px; font: 600 13px Inter, sans-serif; cursor: pointer; ${seg(runMode === 'asap')}">${cfg.source === 'bing' ? 'When Bing posts' : 'When the picture is posted'}</button>
-              <button role="radio" aria-checked=${runMode === 'time'} onClick=${() => setCfg({ run_mode: 'time' })} class="sq" style="padding: 7px 14px; min-height: 34px; border: 0; border-radius: 8px; font: 600 13px Inter, sans-serif; cursor: pointer; ${seg(runMode === 'time')}">At a set time</button>
+            <div role="radiogroup" aria-label="When to make them" class="segs">
+              <button role="radio" aria-checked=${runMode === 'asap'} onClick=${() => setCfg({ run_mode: 'asap' })} class="sq" style="${seg(runMode === 'asap')}">${cfg.source === 'bing' ? 'When Bing posts' : 'When the picture is posted'}</button>
+              <button role="radio" aria-checked=${runMode === 'time'} onClick=${() => setCfg({ run_mode: 'time' })} class="sq" style="${seg(runMode === 'time')}">At a set time</button>
             </div>
-            ${runMode === 'time' ? html`<label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="runat">Start time</label><input id="runat" value=${runAtText ?? T(cfg.run_at)} onInput=${(e) => setRunAtText(e.target.value)} onChange=${(e) => { const m = parseTime(e.target.value); if (m != null) setCfg({ run_at: hhmm(m) }); setRunAtText(null); }} inputmode="numeric" style="${inputS}; width: ${c12 ? 90 : 64}px; font-weight: 700; font-size: 15px; text-align: center" />` : null}
+            ${runMode === 'time' ? html`<label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="runat">Start time</label><input id="runat" value=${runAtText ?? T(cfg.run_at)} onInput=${(e) => setRunAtText(e.target.value)} onChange=${(e) => { const m = parseTime(e.target.value); if (m != null) setCfg({ run_at: hhmm(m) }); setRunAtText(null); }} inputmode="numeric" class="field" style="width: ${c12 ? 110 : 84}px; font-weight: 700; font-size: var(--fs-lg); text-align: center" />` : null}
           </div>
         </div>
         ${basic
           ? html`<div style="font-size: 13px; color: var(--fg2); max-width: 300px">Colour grading takes seconds, so there's nothing to wait for.</div>`
           : html`<div style="display: flex; flex-direction: column; gap: 6px">
           <div style="font-size: 13px; color: var(--fg2)">Until they're ready, show</div>
-          <div role="radiogroup" aria-label="What to show until they are ready" style="display: inline-flex; padding: 3px; border-radius: 10px; background: var(--input); border: 1px solid var(--inputB)">
-            <button role="radio" aria-checked=${!quick} onClick=${() => setCfg({ interim: 'keep' })} class="sq" style="padding: 7px 14px; min-height: 34px; border: 0; border-radius: 8px; font: 600 13px Inter, sans-serif; cursor: pointer; ${seg(!quick)}">Yesterday's set</button>
-            <button role="radio" aria-checked=${quick} onClick=${() => setCfg({ interim: 'quick' })} class="sq" style="padding: 7px 14px; min-height: 34px; border: 0; border-radius: 8px; font: 600 13px Inter, sans-serif; cursor: pointer; ${seg(quick)}">A quick colour version</button>
+          <div role="radiogroup" aria-label="What to show until they are ready" class="segs">
+            <button role="radio" aria-checked=${!quick} onClick=${() => setCfg({ interim: 'keep' })} class="sq" style="${seg(!quick)}">Yesterday's set</button>
+            <button role="radio" aria-checked=${quick} onClick=${() => setCfg({ interim: 'quick' })} class="sq" style="${seg(quick)}">A quick colour version</button>
           </div>
         </div>`}
       </div>
-      <div style="position: relative; height: 60px; border-radius: 16px; overflow: hidden; background: rgba(255,255,255,0.08); backdrop-filter: blur(16px) saturate(1.3); border: 1px solid rgba(255,255,255,0.32); box-shadow: 0 12px 28px rgba(0,0,0,0.24), 0 2px 6px rgba(0,0,0,0.16)">
-        ${blocks.map((bl) => html`<div key=${bl.k} style="position: absolute; top: 0; bottom: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; font-size: 13px; font-weight: 600; text-shadow: 0 1px 2px rgba(0,0,0,0.5); white-space: nowrap; border-right: 1px solid rgba(255,255,255,0.4); transition: left 0.5s cubic-bezier(.3,.7,.2,1), width 0.5s cubic-bezier(.3,.7,.2,1); ${bl.bg}; ${bl.dark ? 'color:#132033;text-shadow:none' : 'color:#ffffff'}; ${bl.pos}">${bl.name}</div>`)}
-        <div style="position: absolute; inset: 0; pointer-events: none; border-radius: 16px; background: linear-gradient(180deg, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.07) 46%, rgba(255,255,255,0) 56%, rgba(255,255,255,0.04) 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,0.55)"></div>
+      <div class="tbar" style="position: relative; height: 60px; background: rgba(255,255,255,0.08)">
+        ${blocks.map((bl) => html`<div key=${bl.k} class=${bl.k === 'a' ? 'shimmer' : ''} style="position: absolute; top: 0; bottom: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; font-size: 13px; font-weight: 600; text-shadow: 0 1px 2px rgba(0,0,0,0.5); white-space: nowrap; border-right: 1px solid rgba(255,255,255,0.4); transition: left 0.5s cubic-bezier(.3,.7,.2,1), width 0.5s cubic-bezier(.3,.7,.2,1); ${bl.bg}; ${bl.dark ? 'color:#132033;text-shadow:none' : 'color:#ffffff'}; ${bl.pos}">${bl.name}</div>`)}
+        <div class="sheen" style="background: linear-gradient(180deg, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.07) 46%, rgba(255,255,255,0) 56%, rgba(255,255,255,0.04) 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,0.55)"></div>
       </div>
       <div style="position: relative; height: 18px; margin-top: -8px">
-        ${marks.map((m, i) => html`<div key=${i} style="position: absolute; top: 2px; font-size: 12px; color: var(--fg); white-space: nowrap; border-left: 1px solid var(--fg2); padding-left: 5px; transition: left 0.5s cubic-bezier(.3,.7,.2,1); ${m.s}">${m.t}</div>`)}
+        ${marks.map((m, i) => html`<div key=${i} style="position: absolute; top: 2px; font-size: var(--fs-sm); color: var(--fg); white-space: nowrap; border-left: 1px solid var(--fg2); padding-left: 5px; transition: left 0.5s cubic-bezier(.3,.7,.2,1); ${m.s}">${m.t}</div>`)}
       </div>
       <p style="margin: 0; font-size: 14px; line-height: 1.45; color: var(--fg)">${story}</p>
     </section>
     <div style="display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 4px">
       <div style="display: flex; flex-direction: column; gap: 18px">
-      <section style=${card}>
-        <h2 style="margin: 0; font-size: 15px; font-weight: 700">AI model</h2>
+      <section class="card">
+        <h2>AI model</h2>
         <div style="font-size: 12px; color: var(--fg2)">${gpuLine}</div>
         <div style="display: flex; flex-direction: column; gap: 2px">
-          ${models.map((m) => html`<div key=${m.key} style="display: flex; align-items: center; gap: 10px; padding: 2px 6px; border-radius: 10px; ${m.isUse ? 'background: var(--input); box-shadow: inset 0 0 0 1px var(--inputB), 0 4px 14px rgba(0,0,0,0.1)' : ''}">
+          ${models.map((m) => html`<div key=${m.key} style="display: flex; align-items: center; gap: 10px; padding: 2px 6px; border-radius: var(--r-md); ${m.isUse ? 'background: var(--input); box-shadow: inset 0 0 0 1px var(--inputB), 0 4px 14px rgba(0,0,0,0.1)' : ''}">
               <button onClick=${m.use} style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; text-align: left; padding: 7px 8px; border: 0; background: transparent; color: var(--fg); cursor: pointer; font-family: inherit">
                 <div style="flex: 1; min-width: 0"><div style="font-size: 14px; font-weight: 600">${m.name} <span style="font-weight: 400; color: var(--fg2)">${m.sub}</span></div>
                   ${m.downloading
                     ? html`<div style="font-size: 12px; color: var(--fg)">${m.dlText}</div><div style="margin-top: 5px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden"><div style="height: 100%; border-radius: 3px; background: linear-gradient(90deg, ${a.acc}, ${a.ring}); box-shadow: 0 0 8px ${a.glow}; transition: width 0.4s linear; ${m.dlBar}"></div></div>`
                     : html`<div style="font-size: 12px; color: var(--fg2)">${m.status}${hw && hw.vram && m.vram && m.vram > hw.vram + 0.5 ? ` · more than your ${Math.round(hw.vram)} GB card has: slow` : ''}</div>`}
                 </div>
-                <span style="font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--input); border: 1px solid var(--line); white-space: nowrap">${m.vramText}</span>
+                <span class="chip" style="background: var(--input); border: 1px solid var(--line)">${m.vramText}</span>
                 <div style="width: 96px; font-size: 12px; color: var(--fg2)">${m.qText}</div>
               </button>
               <div style="min-width: 84px; display: flex; gap: 6px; justify-content: flex-end">
-                ${m.canRemake ? html`<button onClick=${m.remake} aria-label=${`Remake today's set with ${m.name}`} title=${`Remake today's set with ${m.name} (other models' pictures stay)`} style="${smallBtn}; display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 0"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="14" sw="2.4" /></button>` : null}
-                ${m.canRemove ? html`<button onClick=${m.remove} style=${smallBtn}>Uninstall</button>` : null}
-                ${m.downloading ? html`<button onClick=${m.cancel} style=${smallBtn}>Cancel</button>` : null}
-                ${m.canInstall ? html`<button onClick=${m.install} style=${smallBtn}>Install</button>` : null}
-                ${m.isUse && m.installed ? html`<span style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: ${a.acc}; color: ${a.text}; border: 1px solid ${a.ring}; font-size: 12px; font-weight: 700; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.18)"><${Icon} d="M5 12l5 5 9-10" size="12" sw="3" />In use</span>` : null}
+                ${m.canRemake ? html`<button onClick=${m.remake} aria-label=${`Remake today's set with ${m.name}`} title=${`Remake today's set with ${m.name} (other models' pictures stay)`} class="btn btn-icon" style="width: 32px"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="14" sw="2.4" /></button>` : null}
+                ${m.canRemove ? html`<button onClick=${m.remove} class="btn">Uninstall</button>` : null}
+                ${m.downloading ? html`<button onClick=${m.cancel} class="btn">Cancel</button>` : null}
+                ${m.canInstall ? html`<button onClick=${m.install} class="btn">Install</button>` : null}
+                ${m.isUse && m.installed ? html`<span class="chip chip-pill" style="background: ${a.acc}; color: ${a.text}; border: 1px solid ${a.ring}; font-weight: 700; box-shadow: 0 2px 8px rgba(0,0,0,0.18)"><${Icon} d="M5 12l5 5 9-10" size="12" sw="3" />In use</span>` : null}
               </div>
             </div>`)}
         </div>
         ${S.install_error ? html`<div style="font-size: 12px; color: ${light ? '#a3262e' : '#ff9d96'}">Download problem: ${S.install_error}</div>` : null}
       </section>
-      <section style="${card}; backdrop-filter: blur(20px) saturate(1.3); box-shadow: 0 10px 30px rgba(0,0,0,0.12)">
-        <h2 style="margin: 0; font-size: 15px; font-weight: 700">Where the daily picture comes from</h2>
+      <section class="card">
+        <h2>Where the daily picture comes from</h2>
         <div role="radiogroup" aria-label="Daily picture source" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
-          ${SOURCES.map((o) => html`<button key=${o.id} role="radio" aria-checked=${cfg.source === o.id} onClick=${() => setCfg({ source: o.id })} class="sq" style="text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid; color: var(--fg); cursor: pointer; font: 400 13px Inter, sans-serif; ${cfg.source === o.id ? 'border-color: var(--inputB); background: var(--input); box-shadow: 0 4px 14px rgba(0,0,0,0.1)' : 'border-color: var(--line); background: transparent'}"><strong style="font-size: 14px">${o.name}</strong><br /><span style="font-size: 12px; color: var(--fg2)">${o.sub}</span></button>`)}
+          ${SOURCES.map((o) => html`<button key=${o.id} role="radio" aria-checked=${cfg.source === o.id} onClick=${() => setCfg({ source: o.id })} class="sq" style="text-align: left; padding: 12px 14px; border-radius: var(--r-md); border: 1px solid; color: var(--fg); cursor: pointer; font: 400 13px Inter, sans-serif; ${cfg.source === o.id ? 'border-color: var(--inputB); background: var(--input); box-shadow: 0 4px 14px rgba(0,0,0,0.1)' : 'border-color: var(--line); background: transparent'}"><strong style="font-size: 14px">${o.name}</strong><br /><span style="font-size: 12px; color: var(--fg2)">${o.sub}</span></button>`)}
         </div>
         ${cfg.source === 'custom' ? html`
-          <div style="display: flex; gap: 8px; align-items: center"><label for="cust" style="font-size: 13px; white-space: nowrap">Address or folder</label><input id="cust" value=${custDraft ?? cfg.custom_source} onInput=${(e) => setCustDraft(e.target.value)} onBlur=${commitCust} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitCust(); } }} placeholder=${snap.os === 'windows' ? 'https://example.com/daily.json  or  D:\\Pictures\\Daily' : 'https://example.com/daily.json  or  ~/Pictures/Daily'} style="${inputS}; flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: custRef.current ?? cfg.custom_source }); if (f) { setCustDraft(null); setCfg({ custom_source: f }); } }} style=${btnS}>Browse…</button><button onClick=${async () => { commitCust(); setTestMsg('Testing…'); await pendingSave.flush(); setTestMsg(await invoke('test_source')); }} style=${btnS}>Test it</button></div>
+          <div style="display: flex; gap: 8px; align-items: center"><label for="cust" style="font-size: 13px; white-space: nowrap">Address or folder</label><input id="cust" value=${custDraft ?? cfg.custom_source} onInput=${(e) => setCustDraft(e.target.value)} onBlur=${commitCust} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitCust(); } }} placeholder=${snap.os === 'windows' ? 'https://example.com/daily.json  or  D:\\Pictures\\Daily' : 'https://example.com/daily.json  or  ~/Pictures/Daily'} class="field" style="flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: custRef.current ?? cfg.custom_source }); if (f) { setCustDraft(null); setCfg({ custom_source: f }); } }} class="btn btn-md">Browse…</button><button onClick=${async () => { commitCust(); setTestMsg('Testing…'); await pendingSave.flush(); setTestMsg(await invoke('test_source')); }} class="btn btn-md">Test it</button></div>
           <div style="font-size: 12px; color: var(--fg2)">${testMsg || 'Works with a direct link to a picture that changes daily, an RSS or JSON feed, or a folder (a different picture is picked each day).'}</div>` : null}
         <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.source_fallback} onChange=${(e) => setCfg({ source_fallback: e.target.checked })} style=${check} />If it has nothing new today, use the next source in this list</label>
       </section>
       </div>
       <div style="display: flex; flex-direction: column; gap: 18px">
-        <section style=${card}>
-          <h2 style="margin: 0; font-size: 15px; font-weight: 700">Saved wallpapers</h2>
-          <div style="display: flex; gap: 8px"><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="fld">Folder</label><input id="fld" readonly value=${snap.images_dir} title="Double-click to open" onDblClick=${() => invoke('open_folder', { path: '' })} style="${inputS}; flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: snap.images_dir }); if (f) setCfg({ images_folder: f }); }} style=${btnS}>Browse…</button></div>
+        <section class="card">
+          <h2>Saved wallpapers</h2>
+          <div style="display: flex; gap: 8px"><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="fld">Folder</label><input id="fld" readonly value=${snap.images_dir} title="Double-click to open" onDblClick=${() => invoke('open_folder', { path: '' })} class="field" style="flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: snap.images_dir }); if (f) setCfg({ images_folder: f }); }} class="btn btn-md">Browse…</button></div>
           <div style="display: flex; align-items: center; gap: 10px; font-size: 14px">
             <label for="days">Keep for</label>
-            <div style="display: flex; align-items: stretch; border-radius: 8px; overflow: hidden; border: 1px solid var(--inputB)">
+            <div style="display: flex; align-items: stretch; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--inputB)">
               <input id="days" type="text" inputmode="numeric" value=${daysDraft ?? days} onInput=${(e) => setDaysDraft(e.target.value)} onBlur=${commitDays} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitDays(); } if (e.key === 'ArrowUp') { e.preventDefault(); stepDays(1); } if (e.key === 'ArrowDown') { e.preventDefault(); stepDays(-1); } }} style="width: 44px; padding: 7px 8px; border: 0; background: var(--input); color: var(--fg); font: 700 14px Inter, sans-serif; text-align: right" />
               <div style="display: flex; flex-direction: column; gap: 1px; background: var(--inputB)"><button aria-label="One more day" onClick=${() => stepDays(1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▲</button><button aria-label="One less day" onClick=${() => stepDays(-1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▼</button></div>
             </div>
@@ -952,26 +1011,26 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
           </div>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.auto_delete} onChange=${(e) => setCfg({ auto_delete: e.target.checked })} style=${check} />Delete older ones automatically</label>
         </section>
-        <section style=${card}>
-          <h2 style="margin: 0; font-size: 15px; font-weight: 700">Desktop & ${osName}</h2>
+        <section class="card">
+          <h2>Desktop & ${osName}</h2>
           <div style="display: flex; gap: 18px; align-items: center; flex-wrap: wrap; font-size: 14px">
-            <span style="display: flex; gap: 8px; align-items: center">Clock <span role="radiogroup" aria-label="Clock" style="display: inline-flex; padding: 3px; border-radius: 10px; background: var(--input); border: 1px solid var(--inputB)"><button role="radio" aria-checked=${!c12} onClick=${() => setCfg({ clock_12h: false })} class="sq" style="padding: 5px 12px; min-height: 30px; border: 0; border-radius: 7px; font: 600 12px Inter, sans-serif; cursor: pointer; ${seg(!c12)}">24-hour</button><button role="radio" aria-checked=${c12} onClick=${() => setCfg({ clock_12h: true })} class="sq" style="padding: 5px 12px; min-height: 30px; border: 0; border-radius: 7px; font: 600 12px Inter, sans-serif; cursor: pointer; ${seg(c12)}">12-hour</button></span></span>
-            <label style="display: flex; gap: 8px; align-items: center">Picture fit <select class="sel" onChange=${(e) => setCfg({ fit: e.target.value })} style=${inputS}>${FITS.map(([v, l]) => html`<option value=${v} selected=${v === cfg.fit}>${l}</option>`)}</select></label>
+            <span style="display: flex; gap: 8px; align-items: center">Clock <span role="radiogroup" aria-label="Clock" class="segs"><button role="radio" aria-checked=${!c12} onClick=${() => setCfg({ clock_12h: false })} class="sq" style="${seg(!c12)}">24-hour</button><button role="radio" aria-checked=${c12} onClick=${() => setCfg({ clock_12h: true })} class="sq" style="${seg(c12)}">12-hour</button></span></span>
+            <label style="display: flex; gap: 8px; align-items: center">Picture fit <select class="sel field" onChange=${(e) => setCfg({ fit: e.target.value })}>${FITS.map(([v, l]) => html`<option value=${v} selected=${v === cfg.fit}>${l}</option>`)}</select></label>
           </div>
           <label style="display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.lock_screen || cfg.lock_screen_only} disabled=${cfg.lock_screen_only} onChange=${(e) => setCfg({ lock_screen: e.target.checked })} style="${check}; margin-top: 1px" /><span>Use the same wallpaper on the lock screen<br /><span style="font-size: 12px; color: var(--fg2)">It changes with the time of day too</span></span></label>
           <label style="display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.lock_screen_only} onChange=${(e) => setCfg({ lock_screen_only: e.target.checked })} style="${check}; margin-top: 1px" /><span>Only change the lock screen<br /><span style="font-size: 12px; color: var(--fg2)">Leaves your desktop wallpaper alone, for Wallpaper Engine or a wallpaper you already love</span></span></label>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.run_at_startup} onChange=${(e) => setCfg({ run_at_startup: e.target.checked })} style=${check} />Start with ${osName}</label>
           <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.plugged_in_only} onChange=${(e) => setCfg({ plugged_in_only: e.target.checked })} style=${check} />Only run the AI while plugged in</label>
         </section>
-        <${Updates} snap=${snap} cfg=${cfg} setCfg=${setCfg} card=${card} btnS=${btnS} check=${check} a=${a} />
-        <section style=${card}>
-          <h2 style="margin: 0; font-size: 15px; font-weight: 700">Location</h2>
+        <${Updates} snap=${snap} cfg=${cfg} setCfg=${setCfg} check=${check} a=${a} />
+        <section class="card">
+          <h2>Location</h2>
           <div style="font-size: 12px; color: var(--fg2); margin-top: -6px">Used to work out sunrise and sunset. To move or skip a time of day, use edit mode on the overview.</div>
-          <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap"><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="ctry">Country</label><select class="sel" id="ctry" onChange=${(e) => setCfg({ country: e.target.value })} style=${inputS}>${COUNTRIES.map(([v, l]) => html`<option value=${v} selected=${v === cfg.country}>${l}</option>`)}</select><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="zip">ZIP or postal code</label><input id="zip" value=${zip} placeholder="ZIP code" onInput=${(e) => setZip(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter') lookup(); }} onBlur=${() => { if (zip.trim() && zip.trim() !== cfg.zipcode) lookup(); }} style="${inputS}; width: 90px" /><span style="font-size: 13px; color: var(--fg2)">${zipMsg || sunText}</span></div>
+          <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap"><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="ctry">Country</label><select class="sel field" id="ctry" onChange=${(e) => setCfg({ country: e.target.value })}>${COUNTRIES.map(([v, l]) => html`<option value=${v} selected=${v === cfg.country}>${l}</option>`)}</select><label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="zip">ZIP or postal code</label><input id="zip" value=${zip} placeholder="ZIP code" onInput=${(e) => setZip(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter') lookup(); }} onBlur=${() => { if (zip.trim() && zip.trim() !== cfg.zipcode) lookup(); }} class="field" style="width: 110px" /><span style="font-size: 13px; color: var(--fg2)">${zipMsg || sunText}</span></div>
         </section>
       </div>
     </div>
-    <div style="font-size: 11px; line-height: 1.5; color: var(--fg2); text-align: right">Bing Dynamic Desktop ${snap.version}<br />© 2026 Ziobro Industries Corp. All rights reserved.</div>
+    <div style="font-size: var(--fs-xs); line-height: 1.5; color: var(--fg2); text-align: right">Bing Dynamic Desktop ${snap.version}<br />© 2026 Ziobro Industries Corp. All rights reserved.</div>
   </div>
   <${WindowButtons} fg="var(--fg)" />
   </div>
@@ -980,7 +1039,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
 
 // Check for updates: looks at the app's GitHub releases, downloads a newer version, installs
 // it and restarts into it.
-function Updates({ snap, cfg, setCfg, card, btnS, check, a }) {
+function Updates({ snap, cfg, setCfg, check, a }) {
   const u = snap.update || {};
   const stage = u.stage || '';
   const busy = ['checking', 'downloading', 'installing', 'restarting'].includes(stage);
@@ -996,16 +1055,16 @@ function Updates({ snap, cfg, setCfg, card, btnS, check, a }) {
     restarting: `Restarting into version ${u.version}…`,
     error: u.text || 'Something went wrong.',
   }[stage] ?? '';
-  return html`<section style=${card}>
-    <h2 style="margin: 0; font-size: 15px; font-weight: 700">Updates</h2>
+  return html`<section class="card">
+    <h2>Updates</h2>
     <div style="display: flex; gap: 12px; align-items: center">
       <div style="flex: 1; min-width: 0">
         <div style="font-size: 13px; color: ${stage === 'error' ? 'var(--fg)' : 'var(--fg2)'}">${line}${stage === 'downloading' && u.url ? html` · <a href="#" onClick=${(e) => { e.preventDefault(); invoke('open_url', { url: u.url }); }} style="color: var(--link)">what's new</a>` : null}</div>
         ${stage === 'downloading' || stage === 'installing' ? html`<div style="margin-top: 6px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden"><div style="height: 100%; border-radius: 3px; background: linear-gradient(90deg, ${a.acc}, ${a.ring}); box-shadow: 0 0 8px ${a.glow}; transition: width 0.4s linear; width: ${Math.round((u.progress || 0) * 100)}%"></div></div>` : null}
       </div>
       ${stage === 'downloading'
-        ? html`<button onClick=${() => invoke('update_cancel')} style=${btnS}>Cancel</button>`
-        : html`<button disabled=${busy} onClick=${() => invoke('update_start')} style="${btnS}; white-space: nowrap; ${busy ? 'opacity: 0.6; cursor: default' : ''}">${ready ? 'Restart and update now' : 'Check for updates'}</button>`}
+        ? html`<button onClick=${() => invoke('update_cancel')} class="btn btn-md">Cancel</button>`
+        : html`<button class="btn btn-md" disabled=${busy} onClick=${() => invoke('update_start')}>${ready ? 'Restart and update now' : 'Check for updates'}</button>`}
     </div>
     <label style="display: flex; gap: 10px; align-items: center; font-size: 14px; cursor: pointer"><input type="checkbox" checked=${cfg.auto_update} onChange=${(e) => setCfg({ auto_update: e.target.checked })} style=${check} />Install updates automatically</label>
   </section>`;

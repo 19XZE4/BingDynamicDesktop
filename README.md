@@ -148,6 +148,14 @@ Windows (built into Windows 10 and 11), WKWebView on macOS, WebKitGTK on Linux. 
 glass, blur and animations from the design, and makes macOS and Linux ports mostly a matter of
 wallpaper and tray code.
 
+The glass is drawn on the GPU. On Linux the app asks WebKitGTK to composite on the GPU, and only
+turns off its DMA-BUF renderer (`WEBKIT_DISABLE_DMABUF_RENDERER=1`) with NVIDIA's driver or
+without a GPU render node; a value you set yourself is kept. Where there's no GPU (software
+WebGL, a VM, Xvfb, or slow first frames) the window switches to a low-effects look: plain
+see-through panels instead of blurs, and no endless animations. `BDD_EFFECTS=low` or `full`
+forces either look. The shared sizes, glass and button styles are CSS variables and classes at
+the top of `ui/index.html` (`.glass`, `.pop`, `.btn`, `.btn-pill`, `.tint`, `.chip`, `.card`).
+
 ## Building
 
 ```sh

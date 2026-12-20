@@ -185,6 +185,7 @@ dependencies = [
  "tokenizers",
  "tray-icon 0.20.1",
  "ureq",
+ "webkit2gtk",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
  "zip 2.6.1",

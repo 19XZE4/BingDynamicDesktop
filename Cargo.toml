@@ -53,6 +53,8 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.20", default-features = false }
 gtk = "0.18"
+# Same version Tauri's web view (wry) uses; only to ask WebKitGTK for GPU drawing.
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = { version = "0.20", default-features = false }

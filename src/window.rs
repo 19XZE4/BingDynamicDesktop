@@ -24,6 +24,48 @@ use crate::{engine, geocode, paths, pipeline, solar, sources, update, winsys};
 
 static HW: OnceLock<Hardware> = OnceLock::new();
 
+/// Whether the web view can draw with the GPU here (worked out once, before it starts). Without
+/// one the page swaps its blurred glass for plain see-through panels (see `lowfx` in ui/).
+static GPU: OnceLock<bool> = OnceLock::new();
+
+/// Linux: pick WebKitGTK's renderer before the web view starts, and say whether there's a GPU.
+///
+/// WebKitGTK draws through DMA-BUF buffers shared with the GPU, which is fast but draws blank or
+/// garbled windows with NVIDIA's own driver (above all on Wayland) and can't work without a GPU
+/// render node at all (a VM, Xvfb). Only then is it switched off; a value the user set wins.
+#[cfg(target_os = "linux")]
+fn linux_render_setup() -> bool {
+    let nvidia = Path::new("/proc/driver/nvidia").exists()
+        || std::fs::read_to_string("/proc/modules")
+            .map(|m| m.lines().any(|l| l.split_whitespace().next() == Some("nvidia")))
+            .unwrap_or(false);
+    let render_node = std::fs::read_dir("/dev/dri")
+        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")))
+        .unwrap_or(false);
+    let forced_software = std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|v| !v.is_empty() && v != "0");
+    // NVIDIA's driver draws through GLX even without a render node (nvidia-drm not loaded).
+    let gpu = (render_node || nvidia) && !forced_software;
+    if (nvidia || !gpu) && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    log::info!(
+        "Window drawing: {} (NVIDIA driver: {nvidia}, DMA-BUF renderer {})",
+        if gpu { "GPU" } else { "no GPU found, software" },
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some_and(|v| v != "0") { "off" } else { "on" },
+    );
+    gpu
+}
+
+/// What the page should do about heavy effects: `BDD_EFFECTS=low|full` overrides the automatic
+/// choice (handy for testing, or a slow PC the check doesn't catch).
+fn effects_override() -> &'static str {
+    match std::env::var("BDD_EFFECTS").unwrap_or_default().to_ascii_lowercase().as_str() {
+        "low" => "low",
+        "full" => "full",
+        _ => "auto",
+    }
+}
+
 /// Where "Check for updates" has got to (shown in Settings).
 #[derive(Clone, Default, Serialize)]
 struct UpdateState {
@@ -95,6 +137,10 @@ struct Snapshot {
     hw: Option<HwInfo>,
     os: &'static str,
     update: UpdateState,
+    /// The web view can draw with the GPU (false: the page uses its low-effects look).
+    gpu: bool,
+    /// "auto", or "low"/"full" when BDD_EFFECTS forces it.
+    effects: &'static str,
 }
 
 fn day_entry(folder: &Path, tier: &str) -> Day {
@@ -152,6 +198,8 @@ fn snapshot() -> Snapshot {
         hw: HW.get().map(|h| HwInfo { name: h.gpu_name.clone(), vram: h.vram_gb, recommended: hardware::recommend_tier(h) }),
         os: std::env::consts::OS,
         update: UPDATE.lock().unwrap().clone(),
+        gpu: GPU.get().copied().unwrap_or(true),
+        effects: effects_override(),
         cfg,
     }
 }
@@ -347,11 +395,13 @@ pub fn run() -> anyhow::Result<()> {
         cfg.setup_done = true;
         let _ = cfg.save();
     }
-    // WebKitGTK's DMA-BUF renderer draws blank text or windows on some Linux GPU drivers.
+    // Before any other thread starts (it sets environment variables for WebKitGTK).
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    }
+    let _ = GPU.set(linux_render_setup());
+    // WebView2 (Windows) and WKWebView (macOS) use the GPU whenever there is one; nothing here
+    // turns that off.
+    #[cfg(not(target_os = "linux"))]
+    let _ = GPU.set(true);
     // Windows needs Microsoft's WebView2 runtime to draw the window (built into Windows 11 and
     // most Windows 10 PCs). Without it Tauri would crash, so explain instead.
     #[cfg(windows)]
@@ -407,6 +457,17 @@ pub fn run() -> anyhow::Result<()> {
                 if g.maximized {
                     let _ = w.maximize();
                 }
+            }
+            // Ask WebKitGTK to composite on the GPU all the time when there is one (older
+            // versions only switch it on for some pages, so the glass blurs repaint on the CPU).
+            #[cfg(target_os = "linux")]
+            if GPU.get().copied().unwrap_or(false) {
+                let _ = w.with_webview(|wv| {
+                    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
+                    if let Some(s) = WebViewExt::settings(&wv.inner()) {
+                        s.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+                    }
+                });
             }
             let _ = w.set_focus();
             let _ = app.get_webview_window("main");
