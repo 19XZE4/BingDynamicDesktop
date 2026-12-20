@@ -16,6 +16,14 @@ Late afternoon · Sunset · Evening twilight · Night
 4. Close the window. The app keeps running in the tray and makes the new set
    when the daily picture is posted (or at a time you choose).
 
+### On a Mac
+
+Unzip and drag **Bing Dynamic Desktop.app** to Applications. The app isn't notarized by Apple,
+so the first time, right-click it and choose **Open**, then **Open** again (or run
+`xattr -dr com.apple.quarantine "/Applications/Bing Dynamic Desktop.app"`). It lives in the
+menu bar (a sun), not the Dock, and keeps its data in `~/Library/Application Support/BingDynamicDesktop`.
+The AI models are Windows-only for now, so a Mac uses colour grading.
+
 ### The main window
 
 * The wallpaper fills the window, with the time of day's name and its hours top left.
@@ -121,6 +129,10 @@ cargo test
 
 On Linux you need the WebKitGTK dev packages (`libwebkit2gtk-4.1-dev`). Tauri crates are pinned
 in `Cargo.lock` (newer tauri-macros/codegen releases don't match tauri 2.11.6).
+
+On a Mac, `packaging/macos/build.sh` builds the app for Apple Silicon and Intel and zips it as
+`dist/BingDynamicDesktop-vX.Y.Z-macos.zip`. GitHub Actions runs it on every push to `main`
+(workflow "macOS build"); the zip is under the run's **Artifacts**.
 
 Command-line options: `--settings`, `--background`, `--once [--force]`, `--schedule`,
 `--process-folder <dir>`.

@@ -31,10 +31,14 @@ mod pipeline;
 mod solar;
 mod sources;
 mod status;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sun_icon;
 #[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
+#[cfg(target_os = "macos")]
+mod tray_macos;
 mod update;
 mod window;
 mod winsys;
@@ -60,6 +64,22 @@ fn main() {
 
     if has("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // Packaging helper (macOS .app icon): --write-icon <png> <size>
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if has("--write-icon") {
+        let args: Vec<String> = std::env::args().collect();
+        let i = args.iter().position(|a| a == "--write-icon").unwrap();
+        let (Some(path), Some(size)) = (args.get(i + 1), args.get(i + 2).and_then(|s| s.parse::<u32>().ok())) else {
+            eprintln!("usage: --write-icon <png> <size>");
+            std::process::exit(2);
+        };
+        let img = image::RgbaImage::from_raw(size, size, sun_icon::sun_rgba(size)).unwrap();
+        if let Err(e) = img.save(path) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -146,7 +166,9 @@ fn main() {
     tray::run(d);
     #[cfg(target_os = "linux")]
     tray_linux::run(d);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    tray_macos::run(d, !has("--background"));
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         // No tray icon here yet: just keep ticking.
         let mut d = d;

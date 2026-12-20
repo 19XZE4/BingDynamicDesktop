@@ -69,6 +69,9 @@ pub fn detect() -> Hardware {
 }
 
 pub fn recommend_tier(hw: &Hardware) -> &'static str {
+    if !cfg!(windows) {
+        return "basic"; // the AI engine download is only set up for Windows so far
+    }
     match (hw.backend, hw.vram_gb) {
         ("cpu", _) => "basic",
         (_, Some(v)) if v >= 15.0 => "quality",

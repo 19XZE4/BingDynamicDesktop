@@ -27,7 +27,11 @@ pub fn home() -> PathBuf {
         if let Some(h) = std::env::var_os("BDD_HOME") {
             return PathBuf::from(h);
         }
-        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("data"))) {
+        let exe = std::env::current_exe().ok();
+        // Inside a macOS .app the bundle must stay untouched (and may be read-only), so the
+        // data goes to ~/Library/Application Support instead.
+        let in_bundle = exe.as_ref().is_some_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
+        if let Some(dir) = exe.and_then(|e| e.parent().map(|p| p.join("data"))).filter(|_| !in_bundle) {
             if writable(&dir) {
                 return dir;
             }
