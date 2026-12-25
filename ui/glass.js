@@ -126,6 +126,9 @@ void main(){
 
   function create({ canvas, root, plain, fetchBlob }) {
     addStyle();
+    // WebGL draws off the page and each frame is copied to the visible canvas: some Macs show
+    // every WebGL canvas in a web view as blank, although it draws correctly.
+    const glc = document.createElement('canvas'), show = plain ? null : canvas.getContext('2d', { alpha: false });
     let gl = null, prog = {}, quad = null, fbo = {}, dead = false, broken = false;
     let W = 0, H = 0, dpr = 1;
     let layers = [];            // bottom to top: {src, tex, cover, map, a0, t0, ms}
@@ -179,7 +182,7 @@ void main(){
     };
     const use = (name, to) => {
       const { p, u } = prog[name]; gl.useProgram(p);
-      if (to !== undefined) { const f = to ? fbo[to] : null; gl.bindFramebuffer(gl.FRAMEBUFFER, f ? f.fb : null); gl.viewport(0, 0, f ? f.w : canvas.width, f ? f.h : canvas.height); }
+      if (to !== undefined) { const f = to ? fbo[to] : null; gl.bindFramebuffer(gl.FRAMEBUFFER, f ? f.fb : null); gl.viewport(0, 0, f ? f.w : glc.width, f ? f.h : glc.height); }
       gl.uniform2f(u.uView, W, H); gl.uniform4f(u.uBox, 0, 0, W, H); return u;
     };
     const tex = (unit, t, loc) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(loc, unit); };
@@ -280,10 +283,11 @@ void main(){
       const w = root.clientWidth, h = root.clientHeight, d = Math.min(window.devicePixelRatio || 1, 2);
       if (w === W && h === H && d === dpr && fbo.scene) return false;
       if (!w || !h) return false;
-      W = w; H = h; dpr = d; canvas.width = Math.round(w * d); canvas.height = Math.round(h * d);
-      target('scene', canvas.width, canvas.height); target('comp', canvas.width, canvas.height);
+      W = w; H = h; dpr = d; glc.width = Math.round(w * d); glc.height = Math.round(h * d);
+      target('scene', glc.width, glc.height); target('comp', glc.width, glc.height);
       for (const n of ['b1', 'b2']) target(n, w / BLUR_DIV, h / BLUR_DIV);
       for (const n of ['w1', 'w2']) target(n, w / WIDE_DIV, h / WIDE_DIV);
+      canvas.width = glc.width; canvas.height = glc.height;
       sceneDirty = true; return true;
     };
     const drawScene = () => {
@@ -328,6 +332,7 @@ void main(){
       copy('scene', thumbs ? 'comp' : null);
       for (const q of list) if (q.name !== 'thumb') drawShape(q, fbo.scene.tex);
       if (thumbs) { copy('comp', null); for (const q of list) if (q.name === 'thumb') drawShape(q, fbo.comp.tex); }
+      show.drawImage(glc, 0, 0);
       stats.frames++; stats.ms = performance.now() - t;
     };
     const frame = (now) => {
@@ -389,8 +394,8 @@ void main(){
     mo.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'data-glass', 'data-glass-tint', 'data-glass-tint-amount', 'data-glass-bands', 'data-glass-ink'] });
     const ro = window.ResizeObserver ? new ResizeObserver(() => wake(60)) : null; if (ro) ro.observe(root);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => wake(60));
-    on(canvas, 'webglcontextlost', (e) => { e.preventDefault(); clearTimeout(lostTimer); lostTimer = setTimeout(fail, 3000); });
-    on(canvas, 'webglcontextrestored', () => {
+    on(glc, 'webglcontextlost', (e) => { e.preventDefault(); clearTimeout(lostTimer); lostTimer = setTimeout(fail, 3000); });
+    on(glc, 'webglcontextrestored', () => {
       clearTimeout(lostTimer); if (broken || dead) return;
       layers.forEach((l) => { l.tex = null; }); shapes.forEach((s) => { s.btex = null; });
       try { initGL(); } catch (e) { console.error(e); return fail(); }
@@ -401,8 +406,8 @@ void main(){
     try {
       if (plain) throw new Error('low effects');
       const o = { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'low-power' };
-      gl = canvas.getContext('webgl', o) || canvas.getContext('experimental-webgl', o);
-      if (!gl) throw new Error('WebGL is not available'); initGL(); wake(200);
+      gl = glc.getContext('webgl', o) || glc.getContext('experimental-webgl', o);
+      if (!gl || !show) throw new Error('WebGL is not available'); initGL(); wake(200);
       // If frames come but none could be drawn (a graphics driver that gives up quietly), don't
       // leave the controls without a background.
       const check = (n) => { if (dead || broken) return; if (stats.frames) return; if (document.hidden) { setTimeout(check, 1500, n); return; } if (n) { wake(200); setTimeout(check, 1000, n - 1); return; } console.warn('Glass falls back to CSS: nothing was drawn'); fail(); };
