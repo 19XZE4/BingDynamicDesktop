@@ -21,6 +21,7 @@ jobs:
           PIC=$(find "/System/Library/Desktop Pictures" -maxdepth 2 \( -name '*.heic' -o -name '*.jpg' \) -size +1M | head -1); echo "$PIC"
           sips -s format jpeg -Z 2560 "$PIC" --out "$DAY/original.jpg"
           echo "{\"date\":\"$(date +%Y%m%d)\",\"title\":\"Test picture\",\"copyright\":\"\",\"source\":\"bing\"}" > "$DAY/bing.json"
+          echo '{"x":20,"y":40,"w":980,"h":660,"maximized":false}' > "$BDD_HOME/window.json"
           brew install cliclick >/dev/null 2>&1 || true
           target/debug/bing-dynamic-desktop --settings > app.log 2>&1 & P=$!
           sleep 15; screencapture -x shots/1-overview.png; cat "$BDD_HOME/window.json" 2>/dev/null || true
@@ -35,8 +36,7 @@ jobs:
           cliclick c:$((X + 26)),$((Y + 29)) || true
           sleep 3; if kill -0 $P 2>/dev/null; then echo "STILL OPEN after the red button"; else echo "closed by the red button"; fi
           screencapture -x shots/3-after-close.png; cat app.log "$BDD_HOME"/*.log || true; kill $P 2>/dev/null || true
-      - uses: actions/upload-artifact@v4
+      - name: Print the pictures (small)
         if: always()
-        with:
-          name: mac-look
-          path: shots
+        run: |
+          for f in shots/*.png; do sips -s format jpeg -s formatOptions 70 -Z 1400 "$f" --out s.jpg >/dev/null; echo "PIC $(basename $f)"; base64 -i s.jpg | fold -w 180 | sed 's/^/B64 /'; echo "END"; done
