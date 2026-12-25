@@ -1,0 +1,42 @@
+# Temporary: opens the window on a real Mac runner and takes pictures of it. Removed before merging.
+name: Mac look check
+on:
+  push:
+    branches: [claude/project-thread-mef6cp]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sw_vers; xcrun --show-sdk-version; cargo build --locked
+      - name: Pictures of the window
+        run: |
+          export BDD_HOME=$PWD/home BDD_EFFECTS=full
+          DAY=$BDD_HOME/images/$(date +%F); mkdir -p "$DAY" shots
+          ls "/System/Library/Desktop Pictures" | head -40
+          PIC=$(find "/System/Library/Desktop Pictures" -maxdepth 2 \( -name '*.heic' -o -name '*.jpg' \) -size +1M | head -1); echo "$PIC"
+          sips -s format jpeg -Z 2560 "$PIC" --out "$DAY/original.jpg"
+          echo "{\"date\":\"$(date +%Y%m%d)\",\"title\":\"Test picture\",\"copyright\":\"\",\"source\":\"bing\"}" > "$DAY/bing.json"
+          brew install cliclick >/dev/null 2>&1 || true
+          target/debug/bing-dynamic-desktop --settings > app.log 2>&1 & P=$!
+          sleep 15; screencapture -x shots/1-overview.png; cat "$BDD_HOME/window.json" 2>/dev/null || true
+          cat > win.swift <<'S'
+          import CoreGraphics
+          let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
+          for w in l where (w[kCGWindowOwnerName as String] as? String ?? "").lowercased().contains("bing") { let b = w[kCGWindowBounds as String] as! [String: Double]; if b["Width"]! > 500 { print(Int(b["X"]!), Int(b["Y"]!), Int(b["Width"]!), Int(b["Height"]!)); break } }
+          S
+          read X Y W H < <(swift win.swift); echo "window: $X $Y $W $H"
+          cliclick c:$((X + W - 66)),$((Y + H - 58)) || true
+          sleep 3; screencapture -x shots/2-settings.png
+          cliclick c:$((X + 26)),$((Y + 29)) || true
+          sleep 3; if kill -0 $P 2>/dev/null; then echo "STILL OPEN after the red button"; else echo "closed by the red button"; fi
+          screencapture -x shots/3-after-close.png; cat app.log "$BDD_HOME"/*.log || true; kill $P 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-look
+          path: shots
