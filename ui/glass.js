@@ -109,6 +109,8 @@ void main(){
   const mq = (q) => { try { return window.matchMedia(q); } catch (e) { return { matches: false }; } };
   const newCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
   const cache = new Map();      // decoded pictures, kept between visits to the overview
+  // A web view can leave a request hanging instead of refusing it.
+  const within = (ms, p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('no answer')), ms))]);
   let styled = false;
   const addStyle = () => {
     if (styled) return; styled = true;
@@ -194,7 +196,7 @@ void main(){
       let bmp;
       try {
         let blob;
-        try { const r = await fetch(url); if (!r.ok) throw new Error('HTTP ' + r.status); blob = await r.blob(); }
+        try { const r = await within(4000, fetch(url)); if (!r.ok) throw new Error('HTTP ' + r.status); blob = await r.blob(); }
         catch (e) { if (!fetchBlob) throw e; blob = await fetchBlob(url); }
         bmp = await createImageBitmap(blob);
       } catch (e) {
@@ -401,6 +403,10 @@ void main(){
       const o = { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'low-power' };
       gl = canvas.getContext('webgl', o) || canvas.getContext('experimental-webgl', o);
       if (!gl) throw new Error('WebGL is not available'); initGL(); wake(200);
+      // If frames come but none could be drawn (a graphics driver that gives up quietly), don't
+      // leave the controls without a background.
+      const check = (n) => { if (dead || broken) return; if (stats.frames) return; if (document.hidden) { setTimeout(check, 1500, n); return; } if (n) { wake(200); setTimeout(check, 1000, n - 1); return; } console.warn('Glass falls back to CSS: nothing was drawn'); fail(); };
+      setTimeout(check, 1500, 1);
     } catch (e) { console.warn('Glass falls back to CSS:', e.message); fail(); }
 
     return {
