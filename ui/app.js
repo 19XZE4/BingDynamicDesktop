@@ -1,6 +1,17 @@
 // Bing Dynamic Desktop window: the overview and the Settings page, ported from the final
 // mockup. The Rust side (src/window.rs) supplies the data through `invoke`.
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
+import './glass.js';
+
+// The Mac look: Liquid Glass (glass.js) instead of the aero-style glass of Windows and Linux. Same
+// layout and features. src/window.rs sets __BDD_LOOK__ before the page loads; `html.mac` in
+// index.html holds its styles.
+const MAC = window.__BDD_LOOK__ === 'mac';
+if (MAC) document.documentElement.classList.add('mac');
+// Marks an element as a piece of glass for glass.js to draw (nothing on other systems).
+const lens = (kind = 'regular', more) => (MAC ? { 'data-glass': kind, ...more } : {});
+const INK = { 'data-glass-ink': 'auto' }; // text turns dark where the picture behind is bright
+const tintLens = (c, amount = 0.5) => lens('regular', { 'data-glass-tint': c, 'data-glass-tint-amount': amount });
 
 const TAURI = window.__TAURI__;
 const invoke = TAURI ? TAURI.core.invoke : window.__BDD_MOCK__.invoke;
@@ -26,10 +37,11 @@ const RM = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduc
 FX.reduced = !!(RM && RM.matches);
 if (RM && RM.addEventListener) RM.addEventListener('change', (e) => { FX.reduced = e.matches; applyFx(); });
 const applyFx = () => {
-  const why = FX.forced ? (FX.forced === 'low' ? 'forced' : '') : FX.noGpu ? 'no-gpu' : FX.softGl ? 'software-gl' : FX.slow ? 'slow-frames' : FX.reduced ? 'reduced-motion' : '';
+  const why = FX.forced ? (FX.forced === 'low' ? 'forced' : '') : FX.noGpu ? 'no-gpu' : FX.softGl ? 'software-gl' : FX.slow ? 'slow-frames' : FX.reduced && !MAC ? 'reduced-motion' : '';
   const el = document.documentElement;
   el.classList.toggle('lowfx', !!why);
   if (why) el.dataset.lowfx = why; else delete el.dataset.lowfx;
+  if (why && FX.glass) FX.glass.fallback();
 };
 try {
   const gl = document.createElement('canvas').getContext('webgl');
@@ -115,6 +127,8 @@ const ACC = {
 };
 const ACC_OF = { midnight: 'night', night: 'night', morning_twilight: 'dusk', evening_twilight: 'dusk', sunrise: 'sun', sunset: 'sun' };
 const accOf = (key) => ACC[ACC_OF[key] || 'day'];
+// Switches on the Mac: graphite by day (light grey would look switched off).
+const MAC_SWITCH = { day: '#56617a', sun: '#e07a2c', dusk: '#5d73c9', night: '#4562c2' };
 const LIGHT = ['early_morning', 'late_morning', 'noon', 'afternoon', 'late_afternoon'];
 const skyStops = (p) => p.sky.match(/#[0-9a-f]{6}/gi);
 
@@ -206,15 +220,19 @@ const Icon = ({ d, size = 18, sw = 1.8, style = '' }) => html`<svg width=${size}
 // A settings change still waiting to be saved; the close button saves it first.
 const pendingSave = { flush: () => Promise.resolve() };
 
+const saveBeforeClose = async () => {
+  // Commit a half-typed field (its blur handler saves it), then save before closing.
+  const el = document.activeElement;
+  if (el && el !== document.body && el.blur) el.blur();
+  try { await Promise.race([pendingSave.flush(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) { console.error(e); }
+};
+// The Mac has its own buttons (top left); the window closes once this handler is done.
+if (MAC && TAURI) win().onCloseRequested(saveBeforeClose).catch((e) => console.error(e));
+
 function WindowButtons({ fg }) {
+  if (MAC) return null;
   const w = win();
-  const close = async () => {
-    // Commit a half-typed field (its blur handler saves it), then save before closing.
-    const el = document.activeElement;
-    if (el && el !== document.body && el.blur) el.blur();
-    try { await Promise.race([pendingSave.flush(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) { console.error(e); }
-    if (w) w.close();
-  };
+  const close = async () => { await saveBeforeClose(); if (w) w.close(); };
   return html`<div role="group" aria-label="Window" style="position: absolute; z-index: 30; top: 0; right: 0; display: flex; color: ${fg}">
     <button class="wc" aria-label="Minimize" title="Minimize" onClick=${() => w && w.minimize()} style="color: ${fg}"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" stroke-width="1"></path></svg></button>
     <button class="wc" aria-label="Maximize" title="Maximize" onClick=${() => w && w.toggleMaximize()} style="color: ${fg}"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" stroke-width="1" rx="1"></rect></svg></button>
@@ -222,7 +240,7 @@ function WindowButtons({ fg }) {
   </div>`;
 }
 // Empty top strip you can drag the window by (double-click maximises).
-const DragStrip = ({ h = 30 }) => html`<div data-tauri-drag-region style="position: absolute; z-index: 6; left: 0; right: 140px; top: 0; height: ${h}px"></div>`;
+const DragStrip = ({ h = 30 }) => html`<div data-tauri-drag-region style="position: absolute; z-index: 6; left: 0; right: ${MAC ? 0 : 140}px; top: 0; height: ${MAC ? 44 : h}px"></div>`;
 
 // ---------------------------------------------------------------------------------------------
 // The app
@@ -341,7 +359,7 @@ function ModelPicker({ snap, setCfg, setPage }) {
   const shown = snap.shown_tier;
   const installed = snap.tiers.filter((t) => t.installed);
   return html`<div ref=${box} style="position: relative">
-    <button class="btn glass" aria-haspopup="listbox" aria-expanded=${open} onClick=${() => setOpen(!open)} title="Switch the AI model">
+    <button class="btn glass" ...${lens()} aria-haspopup="listbox" aria-expanded=${open} onClick=${() => setOpen(!open)} title="Switch the AI model">
       <${Icon} d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5" size="13" sw="2" />${nameOf(shown)}
       <${Icon} d=${open ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} size="12" sw="2.4" />
     </button>
@@ -426,6 +444,24 @@ function Overview({ snap, cfg, setCfg, setPage }) {
     fl.layers = [...fl.layers.filter((l) => l.loaded), { url, n: fl.n, loaded: false }].slice(-3);
   }
 
+  // ---- Mac: glass.js draws the picture, so the glass over it can bend it ----
+  const rootRef = useRef(null), lensRef = useRef(null), glassRef = useRef(null);
+  useEffect(() => {
+    if (!MAC) return undefined;
+    const g = window.LiquidGlass.create({
+      canvas: lensRef.current, root: rootRef.current, plain: document.documentElement.classList.contains('lowfx'),
+      // If the web view won't let fetch() read img://, the bytes come through a command instead.
+      fetchBlob: async (u) => new Blob([await invoke('image_bytes', { url: u })]),
+    });
+    g.setShade({ top: 0.24, bottom: 0.44, vignette: 0.18, color: '#080a10' });
+    glassRef.current = FX.glass = g;
+    return () => { FX.glass = glassRef.current = null; g.destroy(); };
+  }, []);
+  useEffect(() => {
+    if (!glassRef.current) return;
+    if (url) glassRef.current.setImage(url, { fade: 900 }); else glassRef.current.setBackground(stops);
+  }, [url || p.key]);
+
   // ---- keep the desktop in step with what's picked here ----
   useEffect(() => {
     if (st.drag) return;
@@ -472,6 +508,13 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       zone: `left:${l}%;width:${w}%`,
     };
   });
+
+  // Mac: the sections' colours live inside the glass, so the marker's lens bends them too.
+  const bands = MAC ? JSON.stringify(segsRaw.flatMap((s) => {
+    if (s.e <= s.s) return [];
+    const c = skyStops(s.q), from = s.s / 1440, to = s.e / 1440, mid = from + (to - from) * fillOf(s.i);
+    return [[from, mid, c[c.length - 1], c[0], 0.5, 0], [mid, to, '#c9ccd4', '#8f939e', 0.42, 1]].filter((x) => x[1] > x[0]);
+  })) : '';
 
   // ---- edit handles: removed times keep their two edges stuck together and move as one ----
   const groupOf = (k) => {
@@ -659,13 +702,13 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const rangeEnd = idx === 0 && selMin < b[0] ? ends[0] : ends[idx];
 
   return html`
-  <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: Inter, system-ui, sans-serif">
+  <div ref=${rootRef} style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: var(--font)">
     <div style="position: absolute; inset: 0; background: ${p.sky}; transition: background 1.1s"></div>
-    <div class="layers">${fl.layers.map((l, i) => html`<div key=${l.n} class=${'layer' + (l.loaded ? ' on' : '')} style="z-index: ${i + 1}; background-image: url('${l.url}')">
+    ${MAC ? html`<canvas ref=${lensRef} aria-hidden="true" style="position: absolute; inset: 0; width: 100%; height: 100%"></canvas>` : html`<div class="layers">${fl.layers.map((l, i) => html`<div key=${l.n} class=${'layer' + (l.loaded ? ' on' : '')} style="z-index: ${i + 1}; background-image: url('${l.url}')">
       <img src=${l.url} alt="" style="display:none" onLoad=${() => { if (!l.loaded) { l.loaded = true; force((x) => x + 1); } }} />
-    </div>`)}</div>
+    </div>`)}</div>`}
     ${!day ? html`<div style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 15px; color: rgba(255,255,255,0.8); text-shadow: 0 1px 4px rgba(0,0,0,0.6)">No picture yet. Today's picture downloads as soon as the background app is running.</div>` : null}
-    <div style="position: absolute; inset: 0; z-index: 50; pointer-events: none">
+    <div class="shades" style="position: absolute; inset: 0; z-index: 50; pointer-events: none">
       <div style="position: absolute; inset: 0; background: radial-gradient(ellipse 75% 70% at 50% 45%, rgba(0,0,0,0) 55%, rgba(0,0,0,0.38) 100%)"></div>
       <div style="position: absolute; left: 0; right: 0; top: 0; height: 70px; background: linear-gradient(180deg, rgba(0,0,0,0.28), rgba(0,0,0,0))"></div>
       <div style="position: absolute; left: 0; right: 0; bottom: 0; height: 300px; opacity: 0.8; transition: background 1.1s; background: linear-gradient(0deg, ${horizon}cc 0%, ${horizon}55 35%, ${horizon}00 100%)"></div>
@@ -673,16 +716,16 @@ function Overview({ snap, cfg, setCfg, setPage }) {
     </div>
     <div style="position: absolute; inset: 0; z-index: 60">
     <${DragStrip} />
-    <div style="position: absolute; top: 34px; left: 36px; text-shadow: 0 1px 4px rgba(0,0,0,0.55)">
-      <div style="display: flex; gap: 10px; align-items: center; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: #ffffff">
+    <div style="position: absolute; top: ${MAC ? 56 : 34}px; left: 36px; text-shadow: 0 1px 4px rgba(0,0,0,0.55)">
+      <div style="display: flex; gap: 10px; align-items: center; font-size: 13px; ${MAC ? 'font-weight: 600' : 'letter-spacing: 0.08em; text-transform: uppercase'}; color: #ffffff">
         ${day ? html`<span>${dayI === 0 ? "Today's image" : `${dn.date} image`}${day.title ? ` · ${day.title}` : ''}</span>` : null}
       </div>
       <div style="font-size: 44px; font-weight: 700; line-height: 1.1; margin-top: 6px">${p.label}</div>
       <div style="font-size: 15px; color: #ffffff; margin-top: 4px">${T(`${hhmm(starts[idx])} – ${hhmm(rangeEnd)}`)}</div>
-      ${dayI !== 0 ? html`<button class="btn btn-pill glass" onClick=${() => set({ dayKey: undefined })} style="margin-top: 10px; text-shadow: none">Back to today's image</button>` : null}
+      ${dayI !== 0 ? html`<button class="btn btn-pill glass" ...${lens('regular', INK)} onClick=${() => set({ dayKey: undefined })} style="margin-top: 10px; text-shadow: none">Back to today's image</button>` : null}
     </div>
-    <div class="hz" style="position: absolute; left: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; padding-left: 24px; box-sizing: border-box"><button class="arr btn btn-icon btn-round glass" aria-label="Previous wallpaper" onClick=${() => step(-1)} style="width: 60px; height: 60px"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></button></div>
-    <div class="hz" style="position: absolute; right: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; justify-content: flex-end; padding-right: 24px; box-sizing: border-box"><button class="arr btn btn-icon btn-round glass" aria-label="Next wallpaper" onClick=${() => step(1)} style="width: 60px; height: 60px"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg></button></div>
+    <div class="hz" style="position: absolute; left: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; padding-left: 24px; box-sizing: border-box"><button class="arr btn btn-icon btn-round glass" ...${lens('regular', INK)} aria-label="Previous wallpaper" onClick=${() => step(-1)} style="width: 60px; height: 60px"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></button></div>
+    <div class="hz" style="position: absolute; right: 0; top: 150px; bottom: 190px; width: 140px; display: flex; align-items: center; justify-content: flex-end; padding-right: 24px; box-sizing: border-box"><button class="arr btn btn-icon btn-round glass" ...${lens('regular', INK)} aria-label="Next wallpaper" onClick=${() => step(1)} style="width: 60px; height: 60px"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg></button></div>
 
     <div style="position: absolute; left: 40px; right: 40px; bottom: 26px; display: flex; flex-direction: column">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; min-height: 34px">
@@ -691,26 +734,26 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           : html`<div style="font-size: 13px; color: #e6eaf2; text-shadow: 0 1px 3px rgba(0,0,0,0.6)">${todayLine} · drag the marker or click a time</div>`}
         <div style="display: flex; gap: 8px; align-items: center">
           ${live
-            ? html`<div class="chip chip-pill glass" style="box-sizing: border-box; min-height: var(--h-md); gap: 8px; padding: 0 14px; font-size: var(--fs-md); font-weight: 500"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5ad38a"></span>Live · following the sun</div>`
-            : html`<button onClick=${() => set({ viewMin: null, dayKey: undefined })} class="btn btn-pill tint" style="--tint: ${a.acc}52; --tint-ring: ${a.ring}99"><${Icon} d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4" size="14" sw="2.4" />Back to live time</button>`}
-          ${editing && edited ? html`<button class="btn btn-pill tint" onClick=${() => { setCfg({ custom_times: [] }); set({ b: sunB, active: null, pinned: false, trash: null }); }} style="--tint: rgba(60,196,180,0.32); --tint-ring: rgba(140,240,225,0.6)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path></svg>Match the sun again</button>` : null}
+            ? html`<div class="chip chip-pill glass" ...${lens()} style="box-sizing: border-box; min-height: var(--h-md); gap: 8px; padding: 0 14px; font-size: var(--fs-md); font-weight: 500"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5ad38a"></span>Live · following the sun</div>`
+            : html`<button onClick=${() => set({ viewMin: null, dayKey: undefined })} class="btn btn-pill tint" ...${tintLens(a.acc)} style="--tint: ${a.acc}52; --tint-ring: ${a.ring}99"><${Icon} d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4" size="14" sw="2.4" />Back to live time</button>`}
+          ${editing && edited ? html`<button class="btn btn-pill tint" ...${tintLens('#3cc4b4')} onClick=${() => { setCfg({ custom_times: [] }); set({ b: sunB, active: null, pinned: false, trash: null }); }} style="--tint: rgba(60,196,180,0.32); --tint-ring: rgba(140,240,225,0.6)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path></svg>Match the sun again</button>` : null}
           ${editing && removed.length ? html`<div class="rst" style="position: relative">
             <div class="rlist" role="menu" aria-label="Restore one time of day">
-              <div class="pop" style="padding: 4px; border-radius: var(--r-md); display: flex; flex-direction: column; gap: 2px; min-width: 210px">
+              <div class="pop" ...${lens()} style="padding: 4px; border-radius: var(--r-md); display: flex; flex-direction: column; gap: 2px; min-width: 210px">
                 <div style="padding: 6px 10px 4px; font-size: var(--fs-xs); color: #c9d0de">Restore just one</div>
                 ${restoreList.map((j) => html`<button role="menuitem" class="btn btn-md btn-plain" onClick=${(e) => { e.stopPropagation(); restoreSome([j]); }} style="width: 100%; justify-content: flex-start; gap: 10px; padding: 7px 10px; border: 0; text-align: left"><${Icon} d=${ICON[PH[j].key]} /><span style="flex: 1">${PH[j].label}</span><span style="font-size: var(--fs-xs); color: #c9d0de">Restore</span></button>`)}
               </div>
             </div>
-            <button class="btn btn-pill glass" title="Click to restore all, or hover to pick one" onClick=${() => restoreSome(removed)}><${Icon} d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" size="14" sw="2.4" />Restore removed times (${removed.length})</button>
+            <button class="btn btn-pill glass" ...${lens()} title="Click to restore all, or hover to pick one" onClick=${() => restoreSome(removed)}><${Icon} d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" size="14" sw="2.4" />Restore removed times (${removed.length})</button>
           </div>` : null}
         </div>
       </div>
       <div style="display: flex; gap: 14px; align-items: flex-start">
         <div ref=${barRef} onPointerMove=${move} onPointerUp=${up} onPointerCancel=${up} style="position: relative; flex: 1; height: 76px; touch-action: none; contain: layout">
-          <div class="tbar" style="left: 0; right: 0; top: 0; height: 52px; ${bumpAnim}">
+          <div class="tbar" ...${lens('regular', { 'data-glass-bands': bands })} style="left: 0; right: 0; top: 0; height: 52px; ${bumpAnim}">
             ${segs.map((s) => html`<div key=${'s' + s.key} class="segw" style="position: absolute; top: 0; bottom: 0; overflow: hidden; ${barBump}; ${s.pos}; ${editing ? 'pointer-events:none' : ''}">
                 <button aria-label=${'Show ' + s.label} onClick=${s.pick} class="seg" style="position: absolute; inset: 0; border: 0; padding: 0; cursor: pointer; opacity: 0.3; background: ${s.sky}; transition: filter 0.5s; ${s.baseFx}"></button>
-                ${s.partial ? html`<div style="position: absolute; left: 0; top: 0; bottom: 0; opacity: 0.34; background: ${s.sky}; box-shadow: 2px 0 8px rgba(255,255,255,0.7); pointer-events: none; transition: width 0.6s ease; ${s.fillW}"></div>` : null}
+                ${s.partial ? html`<div class="part" style="position: absolute; left: 0; top: 0; bottom: 0; opacity: 0.34; background: ${s.sky}; box-shadow: 2px 0 8px rgba(255,255,255,0.7); pointer-events: none; transition: width 0.6s ease; ${s.fillW}"></div>` : null}
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -11px 0 0 -11px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${s.iconOp}"><path d=${s.icon}></path></svg>
                 ${s.pulseAnim ? html`<div key=${'p' + pulse.n} class="pulse" style=${s.pulseAnim}></div>` : null}
               </div>`)}
@@ -720,62 +763,62 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           ${segs.map((s) => html`<div key=${'l' + s.key} style="position: absolute; top: 58px; font-size: var(--fs-xs); color: #e6eaf2; transform: translateX(3px); pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.6); ${barBump}; ${s.tick}">${s.time}</div>`)}
           ${!editing ? html`
             ${dayI === 0 ? html`<div style="position: absolute; top: -3px; height: 58px; width: 3px; margin-left: -1px; background: #ffffff; border-radius: 2px; box-shadow: 0 0 10px rgba(255,255,255,0.9); pointer-events: none; left: ${(nowM / 1440) * 100}%"></div>` : null}
-            <button class=${'mark blur' + (st.drag === 'sel' ? ' grabbed' : '')} aria-label="Time marker, drag to scrub through the day" onPointerDown=${(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.setPointerCapture?.(e.pointerId); set({ drag: 'sel' }); }} style="position: absolute; top: -4px; height: 60px; width: 28px; margin-left: -14px; padding: 0; border: 1.5px solid ${a.ring}b3; border-radius: 11px; background: linear-gradient(180deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.06) 48%, rgba(255,255,255,0.01) 52%, rgba(255,255,255,0.09) 100%), ${a.acc}1f; backdrop-filter: blur(6px) saturate(1.5); box-shadow: 0 0 0 1px rgba(0,0,0,0.14), 0 4px 10px rgba(0,0,0,0.22), 0 0 12px ${a.glow}, inset 0 1px 0 rgba(255,255,255,0.45); cursor: grab; touch-action: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${PH.map((q) => html`<svg key=${q.key} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -9px 0 0 -9px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.75)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${q.key === p.key ? 'opacity:1;transform:scale(1)' : 'opacity:0;transform:scale(0.35)'}"><path d=${ICON[q.key]}></path></svg>`)}</button>
-            <div key=${'pill' + (pm.n % 2)} class="tint" style="--tint: ${a.acc}52; --tint-ring: ${a.ring}99; position: absolute; top: -30px; transform: translateX(-50%); padding: 3px 10px; border-radius: var(--r-sm); border: 1px solid var(--tint-ring); ${pillAnim}; font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; pointer-events: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${p.label}</div>
+            <button class=${'mark blur' + (st.drag === 'sel' ? ' grabbed' : '')} ...${lens('thumb')} aria-label="Time marker, drag to scrub through the day" onPointerDown=${(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.setPointerCapture?.(e.pointerId); set({ drag: 'sel' }); }} style="position: absolute; padding: 0; ${MAC ? 'top: -5px; height: 62px; width: 40px; margin-left: -20px; border-radius: 20px' : `top: -4px; height: 60px; width: 28px; margin-left: -14px; border: 1.5px solid ${a.ring}b3; border-radius: 11px; background: linear-gradient(180deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.06) 48%, rgba(255,255,255,0.01) 52%, rgba(255,255,255,0.09) 100%), ${a.acc}1f; backdrop-filter: blur(6px) saturate(1.5); box-shadow: 0 0 0 1px rgba(0,0,0,0.14), 0 4px 10px rgba(0,0,0,0.22), 0 0 12px ${a.glow}, inset 0 1px 0 rgba(255,255,255,0.45)`}; cursor: grab; touch-action: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${PH.map((q) => html`<svg key=${q.key} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position: absolute; left: 50%; top: 50%; margin: -9px 0 0 -9px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.75)); pointer-events: none; transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1.4); ${q.key === p.key ? 'opacity:1;transform:scale(1)' : 'opacity:0;transform:scale(0.35)'}"><path d=${ICON[q.key]}></path></svg>`)}</button>
+            <div key=${'pill' + (pm.n % 2)} class="tint" ...${tintLens(a.acc, 0.35)} style="--tint: ${a.acc}52; --tint-ring: ${a.ring}99; position: absolute; top: ${MAC ? -34 : -30}px; transform: translateX(-50%); padding: 3px 10px; border-radius: var(--r-sm); border: 1px solid var(--tint-ring); ${pillAnim}; font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; pointer-events: none; ${selAnim}; left: ${(selMin / 1440) * 100}%">${p.label}</div>
           ` : null}
           ${editing ? segs.map((s) => html`<div key=${'z' + s.key} class="zone" title=${'Right-click to remove ' + s.label} onContextMenu=${s.ctx} onClick=${() => set({ trash: null })} style="position: absolute; top: 0; height: 52px; ${s.zone}"></div>`) : null}
           ${editing ? handles.map((hd) => html`<button key=${'h' + hd.k} class="hdl blur" aria-label=${hd.label} onPointerDown=${hd.down} style="position: absolute; top: -8px; width: 16px; height: 68px; margin-left: -8px; padding: 0; border-radius: var(--r-sm); border: 1px solid rgba(255,255,255,0.8); background: rgba(255,255,255,0.55); backdrop-filter: blur(10px); box-shadow: 0 4px 12px rgba(0,0,0,0.45); cursor: ew-resize; touch-action: none; display: flex; align-items: center; justify-content: center; gap: 2px; ${hd.style}"><span style="width: 2px; height: 22px; background: rgba(20,24,36,0.6); border-radius: 1px"></span><span style="width: 2px; height: 22px; background: rgba(20,24,36,0.6); border-radius: 1px"></span></button>`) : null}
-          ${showTrash ? html`<div class="trash pop" role="dialog" aria-label=${'Remove ' + PH[trash].label} style="position: absolute; z-index: 6; bottom: calc(100% + 52px); transform: translateX(-50%); padding: 12px 14px; background: rgba(150,28,24,0.72); border-color: rgba(255,160,150,0.55); white-space: nowrap; left: ${(centerOf(b, trash) / 1440) * 100}%">
+          ${showTrash ? html`<div class="trash pop" ...${tintLens('#c0281e', 0.6)} role="dialog" aria-label=${'Remove ' + PH[trash].label} style="position: absolute; z-index: 6; bottom: calc(100% + 52px); transform: translateX(-50%); padding: 12px 14px; background: rgba(150,28,24,0.72); border-color: rgba(255,160,150,0.55); white-space: nowrap; left: ${(centerOf(b, trash) / 1440) * 100}%">
               <div style="position: absolute; left: 50%; top: 100%; width: 2px; height: 50px; margin-left: -1px; background: linear-gradient(180deg, rgba(255,140,130,0.8), rgba(255,140,130,0.15))"></div>
-              <div style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(130,24,20,0.9); border-right: 1px solid rgba(255,160,150,0.55); border-bottom: 1px solid rgba(255,160,150,0.55)"></div>
+              <div class="nib" style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(130,24,20,0.9); border-right: 1px solid rgba(255,160,150,0.55); border-bottom: 1px solid rgba(255,160,150,0.55)"></div>
               <div style="font-size: var(--fs-md); color: #ffe1dc; margin-bottom: 8px">Skip <strong style="color: #ffffff">${PH[trash].label}</strong> every day?</div>
               <div style="display: flex; gap: 8px">
                 <button class="btn btn-md btn-danger" onClick=${() => removeTime(trash)}><${Icon} d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" size="16" sw="2" />Remove from timeline</button>
                 <button class="btn btn-md btn-plain" onClick=${() => set({ trash: null })}>Keep</button>
               </div>
             </div>` : null}
-          ${balloon ? html`<div class="pop" style="position: absolute; z-index: 5; bottom: calc(100% + 52px); transform: translateX(-50%); min-width: 190px; padding: 12px 16px; pointer-events: auto; ${balloon.left}">
+          ${balloon ? html`<div class="pop" ...${lens()} style="position: absolute; z-index: 5; bottom: calc(100% + 52px); transform: translateX(-50%); min-width: 190px; padding: 12px 16px; pointer-events: auto; ${balloon.left}">
               <div style="position: absolute; left: 50%; top: 100%; width: 2px; height: 50px; margin-left: -1px; background: linear-gradient(180deg, rgba(255,255,255,0.7), rgba(255,255,255,0.2))"></div>
-              <div style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(26,30,44,0.9); border-right: 1px solid var(--pop-border); border-bottom: 1px solid var(--pop-border)"></div>
+              <div class="nib" style="position: absolute; left: 50%; bottom: -8px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); background: rgba(26,30,44,0.9); border-right: 1px solid var(--pop-border); border-bottom: 1px solid var(--pop-border)"></div>
               ${balloon.title ? html`<div style="font-size: var(--fs-sm); color: #d5dae6">${balloon.title}</div>` : null}
               ${!pinned ? html`<div style="font-size: 28px; font-weight: 700; line-height: 1.2">${balloon.time}</div>` : html`
                 <div style="display: flex; gap: 8px; align-items: center; margin-top: 4px">
                   <label style="position: absolute; width: 1px; height: 1px; overflow: hidden" for="tm">Start time</label>
-                  <input id="tm" value=${st.draft || ''} onInput=${(e) => set({ draft: e.target.value })} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); applyDraft(); } if (e.key === 'Escape') set({ pinned: false, active: null }); }} inputmode="numeric" style="box-sizing: border-box; width: ${c12 ? 130 : 92}px; height: 38px; padding: 2px 8px; font: 700 24px Inter, sans-serif; color: #ffffff; background: rgba(255,255,255,0.12); border: 1px solid var(--glass-border); border-radius: var(--r-sm)" />
+                  <input id="tm" value=${st.draft || ''} onInput=${(e) => set({ draft: e.target.value })} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); applyDraft(); } if (e.key === 'Escape') set({ pinned: false, active: null }); }} inputmode="numeric" style="box-sizing: border-box; width: ${c12 ? 130 : 92}px; height: 38px; padding: 2px 8px; font: 700 24px var(--font); color: #ffffff; background: rgba(255,255,255,0.12); border: 1px solid var(--glass-border); border-radius: var(--r-sm)" />
                   <button class="btn btn-md btn-solid" onClick=${applyDraft} style="min-height: 38px">Set</button>
                   <button class="btn btn-icon btn-plain" aria-label="Close" onClick=${() => set({ pinned: false, active: null })} style="width: 32px; height: 32px; border: 0; color: #d5dae6; font-size: 18px">×</button>
                 </div>`}
               <div style="display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; font-size: var(--fs-sm); color: #d5dae6"><span>${balloon.sub}</span>
-                ${pinned ? html`<button onClick=${() => { const nb = setB(active, sunB[active]); saveTimes(nb); set({ b: nb, pinned: false, active: null }); }} style="border: 0; padding: 0; background: transparent; color: #7fe3d6; font: 500 var(--fs-sm) Inter, sans-serif; cursor: pointer; text-decoration: underline">Match the sun</button>` : null}
+                ${pinned ? html`<button onClick=${() => { const nb = setB(active, sunB[active]); saveTimes(nb); set({ b: nb, pinned: false, active: null }); }} style="border: 0; padding: 0; background: transparent; color: #7fe3d6; font: 500 var(--fs-sm) var(--font); cursor: pointer; text-decoration: underline">Match the sun</button>` : null}
               </div>
             </div>` : null}
         </div>
-        <div style="position: relative; flex: none"><button onClick=${() => set({ editing: !editing, active: null, pinned: false, drag: null, trash: null })} aria-label="Edit the times of day" title=${editing ? 'Done editing' : 'Edit the times of day'} class="btn btn-icon side" style="width: 52px; height: 52px; ${editing ? '--btn-bg: #ffffff; --btn-bg-hover: #e9ecf3; --btn-fg: #141824' : ''}">
+        <div style="position: relative; flex: none"><button onClick=${() => set({ editing: !editing, active: null, pinned: false, drag: null, trash: null })} aria-label="Edit the times of day" title=${editing ? 'Done editing' : 'Edit the times of day'} class="btn btn-icon side" ...${editing ? {} : lens()} style="width: 52px; height: 52px; ${editing ? '--btn-bg: #ffffff; --btn-bg-hover: #e9ecf3; --btn-fg: #141824' : ''}">
             ${editing ? html`<${Icon} d="M5 12l5 5 9-10" size="20" sw="2.4" />` : html`<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z"></path><path d="M13.5 6.5l4 4"></path></svg>`}
           </button>
-          <button class="gear btn btn-icon side" onClick=${() => setPage('settings')} aria-label="Settings" title="Settings" style="position: absolute; top: 60px; left: 0; width: 52px; height: 40px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg></button>
+          <button class="gear btn btn-icon side" ...${lens()} onClick=${() => setPage('settings')} aria-label="Settings" title="Settings" style="position: absolute; top: 60px; left: 0; width: 52px; height: 40px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg></button>
         </div>
       </div>
       <div style="position: relative; z-index: 20; display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-top: 4px; margin-right: 66px">
         <div style="font-size: var(--fs-sm); color: #e6eaf2; text-shadow: 0 1px 2px rgba(0,0,0,0.6)">${etaText}</div>
         <div style="display: flex; gap: 8px">
-          ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="btn glass">${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
+          ${showPause ? html`<button onClick=${() => setCfg({ ai_paused: !cfg.ai_paused })} class="btn glass" ...${lens()}>${cfg.ai_paused ? 'Resume' : 'Pause'}</button>` : null}
           ${editing ? html`
           <${ModelPicker} snap=${snap} setCfg=${setCfg} setPage=${setPage} />
-          <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="btn glass" aria-disabled=${checking}><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
-          ${day ? html`<button onClick=${() => invoke('command', { cmd: `regenerate-phase ${p.key} ${day.folder}` })} title=${`Makes a new ${p.label} picture for ${dayI === 0 ? 'today' : 'this day'}, keeping the others`} class="btn glass"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />${S.busy && S.making === p.key ? `Remaking ${p.label}…` : `Remake ${p.label}`}</button>` : null}
-          ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="btn glass"><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}`
+          <button onClick=${() => { if (checking) return; set({ checkSent: Date.now() / 1000 }); setTimeout(() => force((n) => n + 1), 5500); invoke('command', { cmd: 'check' }); }} title=${'Looks for a new picture from ' + srcName + ' right now'} class="btn glass" ...${lens()} aria-disabled=${checking}><${Icon} d="M12 4v11M7 10l5 5 5-5M5 20h14" size="13" sw="2.4" />${checkLabel}</button>
+          ${day ? html`<button onClick=${() => invoke('command', { cmd: `regenerate-phase ${p.key} ${day.folder}` })} title=${`Makes a new ${p.label} picture for ${dayI === 0 ? 'today' : 'this day'}, keeping the others`} class="btn glass" ...${lens()}><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />${S.busy && S.making === p.key ? `Remaking ${p.label}…` : `Remake ${p.label}`}</button>` : null}
+          ${days.length ? html`<button onClick=${() => { setCfg({ ai_paused: false }); invoke('command', { cmd: 'regenerate' }); }} title="Makes today's set again from scratch" class="btn glass" ...${lens()}><${Icon} d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" size="13" sw="2.4" />Remake today's set</button>` : null}`
           : null}
         </div>
       </div>
     </div>
 
     <div class="wkpanel" aria-hidden=${!topOpen} style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); -webkit-backdrop-filter: var(--pop-blur); backdrop-filter: var(--pop-blur); border-bottom: 1px solid var(--pop-border); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transform: translateY(${topOpen ? '0' : '-100%'}); visibility: ${topOpen ? 'visible' : 'hidden'}">
-      <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: var(--fs-sm); color: #d5dae6"><span><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style="margin-right: 150px">Kept for ${cfg.keep_days} days (change in Settings)</span></div>
+      <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: var(--fs-sm); color: #d5dae6"><span style=${MAC ? 'margin-left: 66px' : ''}><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style=${MAC ? '' : 'margin-right: 150px'}>Kept for ${cfg.keep_days} days (change in Settings)</span></div>
       ${dayI > 0 ? html`<button class="jump btn btn-pill btn-sm" onClick=${() => set({ dayKey: undefined })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); --btn-bg: rgba(255,255,255,0.16); --btn-bg-hover: rgba(255,255,255,0.28)">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
       <button class="btn btn-icon btn-round" aria-label="Older wallpaper" disabled=${dayI >= n - 1} onClick=${() => set(pickDay(Math.min(n - 1, dayI + 1)))} style="position: absolute; top: 74px; width: 44px; height: 44px; z-index: 2; left: 20px; ${dayI < n - 1 ? '' : 'opacity: 0.3'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
       <button class="btn btn-icon btn-round" aria-label="Newer wallpaper" disabled=${dayI <= 0} onClick=${() => set(pickDay(dayI - 1))} style="position: absolute; top: 74px; width: 44px; height: 44px; z-index: 2; right: 20px; ${dayI > 0 ? '' : 'opacity: 0.3'}"><${Icon} d="M9 5l7 7-7 7" size="22" sw="2.2" /></button>
-      <div class="wkstrip" style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripW / 2 - ITEM_W / 2 - activeJ * PITCH}px)">
+      <div class="wkstrip" style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripW / 2 - ITEM_W / 2 - activeJ * PITCH - (MAC ? 10 : 0)}px)">
         ${strip.map((d) => html`<button key=${d.i} onClick=${() => set(pickDay(d.i))} aria-label=${`Use ${d.date} image, ${d.title}`} style="position: absolute; top: 18px; width: 156px; padding: 0; border: 0; background: transparent; color: #ffffff; cursor: pointer; text-align: center; font-family: inherit; transform-origin: 50% 40%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.5s; ${d.place}">
             <div style="position: relative; height: 88px; border-radius: var(--r-md); overflow: hidden; box-shadow: 0 8px 20px rgba(0,0,0,0.5); background: ${p.sky} center/cover"><div style="position: absolute; inset: 0; background: url('${d.url}') center/cover"></div></div>
             <div style="margin-top: 5px; font-size: var(--fs-sm); font-weight: 600; transition: opacity 0.5s; ${d.cap}">${d.name}</div>
@@ -783,7 +826,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
           </button>`)}
       </div>
     </div>
-    <button class="wk btn btn-pill glass" onClick=${() => set({ top: !topOpen })} aria-expanded=${topOpen} style="position: absolute; z-index: 8; left: 50%; top: 12px; transform: translate(-50%, ${topOpen ? 234 : 0}px)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M3 10h18M8 3v4M16 3v4"></path></svg>${topOpen ? 'Hide past week' : 'Past week'}</button>
+    <button class=${'wk btn btn-pill glass' + (topOpen ? ' open' : '')} ...${topOpen ? {} : lens('regular', INK)} onClick=${() => set({ top: !topOpen })} aria-expanded=${topOpen} style="position: absolute; z-index: 8; left: 50%; top: 12px; transform: translate(-50%, ${topOpen ? 234 : 0}px)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M3 10h18M8 3v4M16 3v4"></path></svg>${topOpen ? 'Hide past week' : 'Past week'}</button>
     <${WindowButtons} fg="#ffffff" />
     </div>
   </div>`;
@@ -825,7 +868,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
     ? '--fg:#132033;--fg2:#3d4a60;--card:rgba(255,255,255,0.55);--cardB:rgba(255,255,255,0.75);--input:rgba(255,255,255,0.7);--inputH:rgba(255,255,255,0.9);--inputB:rgba(19,32,51,0.25);--line:rgba(19,32,51,0.12);--link:#1d4fb8'
     : '--fg:#f1f3f8;--fg2:#c3cadb;--card:rgba(12,16,30,0.5);--cardB:rgba(255,255,255,0.14);--input:rgba(255,255,255,0.08);--inputH:rgba(255,255,255,0.16);--inputB:rgba(255,255,255,0.28);--line:rgba(255,255,255,0.12);--link:#b9c8ff';
   const a = accOf(key);
-  const seg = (on) => (on ? `background:${a.acc};color:${a.text};box-shadow:0 2px 10px rgba(0,0,0,0.3), inset 0 0 0 1px rgba(19,32,51,0.28)` : 'background:transparent;color:var(--fg2)');
+  const seg = (on) => (MAC ? (on ? 'background:var(--knob);color:var(--knobFg);box-shadow:0 1px 4px rgba(0,0,0,0.18),inset 0 0.5px 0 rgba(255,255,255,0.5)' : 'background:transparent;color:var(--fg)') : on ? `background:${a.acc};color:${a.text};box-shadow:0 2px 10px rgba(0,0,0,0.3), inset 0 0 0 1px rgba(19,32,51,0.28)` : 'background:transparent;color:var(--fg2)');
 
   // ---- the model in use ----
   const rec = snap.hw ? snap.hw.recommended : 'basic';
@@ -920,14 +963,14 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
   const osName = snap.os === 'windows' ? 'Windows' : snap.os === 'macos' ? 'macOS' : 'Linux';
 
   return html`
-  <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: Inter, system-ui, sans-serif">
-  <div class="page" style="position: absolute; inset: 0; color: var(--fg); transition: background 0.8s; ${vars}; background: linear-gradient(165deg, ${s[0]} 0%, ${s[1]} 55%, ${s[2]} 100%)">
+  <div style="position: absolute; inset: 0; overflow: hidden; background: #0b0d12; color: #f1f3f8; font-family: var(--font)">
+  <div class=${'page ' + (light ? 'day' : 'dark')} style="position: absolute; inset: 0; color: var(--fg); transition: background 0.8s; ${vars}; --sw: ${MAC_SWITCH[ACC_OF[key] || 'day']}; background: linear-gradient(165deg, ${s[0]} 0%, ${s[1]} 55%, ${s[2]} 100%)">
   <${DragStrip} h=${22} />
-  <div class="scroller" style="position: absolute; top: 22px; left: 0; right: 0; bottom: 0; padding: 4px 32px 30px 40px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto; overflow-x: hidden">
-    <header style="display: flex; align-items: center; gap: 18px; position: relative; z-index: 7">
+  <div class="scroller" style="position: absolute; top: ${MAC ? 0 : 22}px; left: 0; right: 0; bottom: 0; padding: ${MAC ? 68 : 4}px 32px 30px 40px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto; overflow-x: hidden">
+    ${MAC ? null : html`<header style="display: flex; align-items: center; gap: 18px; position: relative; z-index: 7">
       <a href="#" onClick=${(e) => { e.preventDefault(); setPage('overview'); }} style="display: flex; align-items: center; gap: 6px; font-size: 14px; text-decoration: none; color: var(--link)"><${Icon} d="M15 5l-7 7 7 7" size="16" sw="2.2" />Overview</a>
       <h1 style="margin: 0; font-size: 26px">Settings</h1>
-    </header>
+    </header>`}
     <section aria-label="When new wallpapers are made" style="display: flex; flex-direction: column; gap: 14px">
       <div style="display: flex; gap: 28px; align-items: flex-end; flex-wrap: wrap">
         <div style="display: flex; flex-direction: column; gap: 6px">
@@ -989,7 +1032,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
       <section class="card">
         <h2>Where the daily picture comes from</h2>
         <div role="radiogroup" aria-label="Daily picture source" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
-          ${SOURCES.map((o) => html`<button key=${o.id} role="radio" aria-checked=${cfg.source === o.id} onClick=${() => setCfg({ source: o.id })} class="sq" style="text-align: left; padding: 12px 14px; border-radius: var(--r-md); border: 1px solid; color: var(--fg); cursor: pointer; font: 400 13px Inter, sans-serif; ${cfg.source === o.id ? 'border-color: var(--inputB); background: var(--input); box-shadow: 0 4px 14px rgba(0,0,0,0.1)' : 'border-color: var(--line); background: transparent'}"><strong style="font-size: 14px">${o.name}</strong><br /><span style="font-size: 12px; color: var(--fg2)">${o.sub}</span></button>`)}
+          ${SOURCES.map((o) => html`<button key=${o.id} role="radio" aria-checked=${cfg.source === o.id} onClick=${() => setCfg({ source: o.id })} class="sq" style="text-align: left; padding: 12px 14px; border-radius: var(--r-md); border: 1px solid; color: var(--fg); cursor: pointer; font: 400 13px var(--font); ${cfg.source === o.id ? 'border-color: var(--inputB); background: var(--input); box-shadow: 0 4px 14px rgba(0,0,0,0.1)' : 'border-color: var(--line); background: transparent'}"><strong style="font-size: 14px">${o.name}</strong><br /><span style="font-size: 12px; color: var(--fg2)">${o.sub}</span></button>`)}
         </div>
         ${cfg.source === 'custom' ? html`
           <div style="display: flex; gap: 8px; align-items: center"><label for="cust" style="font-size: 13px; white-space: nowrap">Address or folder</label><input id="cust" value=${custDraft ?? cfg.custom_source} onInput=${(e) => setCustDraft(e.target.value)} onBlur=${commitCust} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitCust(); } }} placeholder=${snap.os === 'windows' ? 'https://example.com/daily.json  or  D:\\Pictures\\Daily' : 'https://example.com/daily.json  or  ~/Pictures/Daily'} class="field" style="flex: 1; min-width: 0" /><button onClick=${async () => { const f = await invoke('pick_folder', { start: custRef.current ?? cfg.custom_source }); if (f) { setCustDraft(null); setCfg({ custom_source: f }); } }} class="btn btn-md">Browse…</button><button onClick=${async () => { commitCust(); setTestMsg('Testing…'); await pendingSave.flush(); setTestMsg(await invoke('test_source')); }} class="btn btn-md">Test it</button></div>
@@ -1004,7 +1047,7 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
           <div style="display: flex; align-items: center; gap: 10px; font-size: 14px">
             <label for="days">Keep for</label>
             <div style="display: flex; align-items: stretch; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--inputB)">
-              <input id="days" type="text" inputmode="numeric" value=${daysDraft ?? days} onInput=${(e) => setDaysDraft(e.target.value)} onBlur=${commitDays} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitDays(); } if (e.key === 'ArrowUp') { e.preventDefault(); stepDays(1); } if (e.key === 'ArrowDown') { e.preventDefault(); stepDays(-1); } }} style="width: 44px; padding: 7px 8px; border: 0; background: var(--input); color: var(--fg); font: 700 14px Inter, sans-serif; text-align: right" />
+              <input id="days" type="text" inputmode="numeric" value=${daysDraft ?? days} onInput=${(e) => setDaysDraft(e.target.value)} onBlur=${commitDays} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); commitDays(); } if (e.key === 'ArrowUp') { e.preventDefault(); stepDays(1); } if (e.key === 'ArrowDown') { e.preventDefault(); stepDays(-1); } }} style="width: 44px; padding: 7px 8px; border: 0; background: var(--input); color: var(--fg); font: 700 14px var(--font); text-align: right" />
               <div style="display: flex; flex-direction: column; gap: 1px; background: var(--inputB)"><button aria-label="One more day" onClick=${() => stepDays(1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▲</button><button aria-label="One less day" onClick=${() => stepDays(-1)} style="width: 26px; height: 17px; padding: 0; border: 0; background: var(--input); color: var(--fg); cursor: pointer; font-size: 9px">▼</button></div>
             </div>
             <span>${days === 1 ? 'day' : 'days'}</span><span style="font-size: 12px; color: var(--fg2)">About ${Math.round(days * liveCount * 0.9)} MB</span>
@@ -1032,6 +1075,11 @@ function Settings({ snap, cfg, setCfg, setPage, poll }) {
     </div>
     <div style="font-size: var(--fs-xs); line-height: 1.5; color: var(--fg2); text-align: right">Bing Dynamic Desktop ${snap.version}<br />© 2026 Ziobro Industries Corp. All rights reserved.</div>
   </div>
+  ${MAC ? html`<div class="edge"></div>
+  <header style="position: absolute; z-index: 7; top: 11px; left: 92px; display: flex; align-items: center; gap: 14px; pointer-events: none">
+    <button class="btn btn-icon back" aria-label="Back to the overview" title="Overview" onClick=${() => setPage('overview')} style="pointer-events: auto"><${Icon} d="M15 5l-7 7 7 7" size="18" sw="2.2" /></button>
+    <h1 style="margin: 0; font-size: 17px">Settings</h1>
+  </header>` : null}
   <${WindowButtons} fg="var(--fg)" />
   </div>
   </div>`;

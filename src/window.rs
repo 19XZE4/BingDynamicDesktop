@@ -66,6 +66,13 @@ fn effects_override() -> &'static str {
     }
 }
 
+/// The page's look: "mac" (Liquid Glass, `html.mac` in ui/) on macOS, "" (aero-style glass)
+/// elsewhere. `BDD_LOOK=mac` shows the Mac look on another system, for testing.
+fn look() -> &'static str {
+    let forced = std::env::var("BDD_LOOK").unwrap_or_default().eq_ignore_ascii_case("mac");
+    if cfg!(target_os = "macos") || forced { "mac" } else { "" }
+}
+
 /// Where "Check for updates" has got to (shown in Settings).
 #[derive(Clone, Default, Serialize)]
 struct UpdateState {
@@ -389,6 +396,18 @@ fn serve_image(uri: &tauri::http::Uri) -> Response<Vec<u8>> {
         .unwrap()
 }
 
+/// The bytes behind an `img://` address, for the Mac look's glass (it draws the wallpaper itself)
+/// in case the web view won't let the page fetch() that address.
+#[tauri::command(async)]
+fn image_bytes(url: String) -> Result<tauri::ipc::Response, String> {
+    let uri: tauri::http::Uri = url.parse().map_err(|_| "not an address".to_string())?;
+    let answer = serve_image(&uri);
+    if answer.status() != StatusCode::OK {
+        return Err("no such picture".into());
+    }
+    Ok(tauri::ipc::Response::new(answer.into_body()))
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut cfg = Config::load();
     if !cfg.setup_done {
@@ -420,7 +439,7 @@ pub fn run() -> anyhow::Result<()> {
             let uri = request.uri().clone();
             std::thread::spawn(move || responder.respond(serve_image(&uri)));
         })
-        .invoke_handler(tauri::generate_handler![snapshot, save_config, command, lookup_zip, pick_folder, test_source, open_folder, update_start, update_cancel, open_url])
+        .invoke_handler(tauri::generate_handler![snapshot, save_config, command, lookup_zip, pick_folder, test_source, open_folder, image_bytes, update_start, update_cancel, open_url])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 save_geometry(window);
@@ -433,12 +452,22 @@ pub fn run() -> anyhow::Result<()> {
                 .title("Bing Dynamic Desktop")
                 .inner_size(w, h)
                 .min_inner_size(960.0, 640.0)
-                .decorations(false)
                 .background_color(tauri::window::Color(11, 13, 18, 255))
                 // Keep the web view's cache with the app's other data (the app is portable).
                 .data_directory(paths::data_dir().join("webview"))
+                .initialization_script(format!("window.__BDD_LOOK__ = '{}';", look()))
                 .resizable(true)
                 .visible(true);
+            // Frameless: the page draws its own window buttons. A Mac window keeps the system's
+            // frame, rounded corners and traffic lights, with the page filling it to the top.
+            #[cfg(not(target_os = "macos"))]
+            let win = win.decorations(false);
+            #[cfg(target_os = "macos")]
+            let win = win
+                .decorations(true)
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(19.0, 30.0));
             let win = match &saved {
                 Some(g) => win.position(g.x, g.y),
                 None => win.center(),

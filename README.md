@@ -178,6 +178,11 @@ see-through panels instead of blurs, and no endless animations. `BDD_EFFECTS=low
 forces either look. The shared sizes, glass and button styles are CSS variables and classes at
 the top of `ui/index.html` (`.glass`, `.pop`, `.btn`, `.btn-pill`, `.tint`, `.chip`, `.card`).
 
+On a Mac the same page has a Liquid Glass look (`html.mac` at the end of the styles in
+`ui/index.html`). `ui/glass.js` draws the wallpaper and the glass over it with WebGL, because
+WebKit can't bend a background with CSS; without WebGL it falls back to plain blurred glass.
+`BDD_LOOK=mac` shows this look on Windows or Linux, for testing.
+
 ## Building
 
 ```sh
