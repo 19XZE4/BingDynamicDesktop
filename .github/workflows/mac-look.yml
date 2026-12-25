@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15, macos-15-intel]
+        os: [macos-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -30,7 +30,13 @@ jobs:
           const c=document.querySelector('canvas');if(c){const g=c.getContext('webgl');L.push('canvas '+c.width+'x'+c.height+' '+c.style.cssText+' lost '+(g&&g.isContextLost())+' err '+(g&&g.getError())+' '+(g&&g.getParameter(g.RENDERER))+' root '+c.parentElement.className)}
           let b;await T('fetch',async()=>{const r=await fetch(u);b=await r.blob();return r.status+' '+b.size});await T('ipc',async()=>{const r=await __TAURI__.core.invoke('image_bytes',{url:u});b=b||new Blob([r]);return r.byteLength});
           await T('bitmap',async()=>{const m=await createImageBitmap(b);return m.width+'x'+m.height});await T('img cors',()=>new Promise((y,n)=>{const i=new Image();i.crossOrigin='anonymous';i.onload=()=>y(i.width);i.onerror=()=>n(new Error('error'));i.src=u}));await T('img plain',()=>new Promise((y,n)=>{const i=new Image();i.onload=()=>y(i.width);i.onerror=()=>n(new Error('error'));i.src=u}));
-          const d=document.createElement('pre');d.style.cssText='position:fixed;z-index:999;left:20px;right:20px;top:170px;font:11px monospace;background:#fff;color:#000;white-space:pre-wrap;margin:0;padding:6px';d.textContent=L.concat(__e).join('\n');document.body.append(d);setTimeout(()=>d.remove(),14000)},5000);
+          const row=document.createElement('div');row.style.cssText='position:fixed;z-index:999;left:20px;top:330px;display:flex;gap:6px;font:10px monospace;background:#fff;color:#000;padding:4px';document.body.append(row);
+          const V={plain:{},noalpha:{alpha:false},lowpow:{powerPreference:'low-power'},ours:{alpha:false,antialias:false,depth:false,stencil:false,powerPreference:'low-power'},keep:{alpha:false,preserveDrawingBuffer:true}};
+          const box=(n,c)=>{const b=document.createElement('div');c.style.cssText+=';width:70px;height:50px;display:block';b.append(c,n);row.append(b)};
+          for(const n in V)for(const loop of [0,1]){const c=document.createElement('canvas');c.width=140;c.height=100;const g=c.getContext('webgl',V[n]);const go=()=>{if(!g)return;g.clearColor(1,.2,.1,1);g.clear(g.COLOR_BUFFER_BIT);if(loop&&row.isConnected)requestAnimationFrame(go)};go();if(!loop){const q=new Uint8Array(4);if(g)g.readPixels(5,5,1,1,g.RGBA,g.UNSIGNED_BYTE,q);L.push(n+' pixel '+q)}box(n+(loop?' loop':''),c)}
+          {const c=document.createElement('canvas');c.width=140;c.height=100;const x=c.getContext('2d');x.fillStyle='#00aa00';x.fillRect(0,0,140,100);box('2d',c)}
+          if(c){__g.refresh();await new Promise(r=>{const t0=window.__stats.frames;const k=()=>{if(window.__stats.frames>t0)r();else requestAnimationFrame(k)};k();setTimeout(r,2000)});const y=document.createElement('canvas');y.width=280;y.height=200;y.getContext('2d').drawImage(c,0,0,280,200);box('ours>2d',y);const im=new Image();im.src=c.toDataURL('image/jpeg');box('ours>url',im);L.push('css size '+JSON.stringify(c.getBoundingClientRect())+' vis '+getComputedStyle(c).visibility)}
+          const d=document.createElement('pre');d.style.cssText='position:fixed;z-index:999;left:20px;right:20px;top:170px;font:11px monospace;background:#fff;color:#000;white-space:pre-wrap;margin:0;padding:6px';d.textContent=L.concat(__e).join('\n');document.body.append(d);setTimeout(()=>{d.remove();row.remove()},14000)},5000);
           </script>
           H
           perl -0pi -e 'BEGIN{local $/;open F,"dbg.html";$d=<F>} s/<body>/"<body>".$d/e' ui/index.html
