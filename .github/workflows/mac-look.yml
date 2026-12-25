@@ -12,6 +12,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Debug text over the page (this run only)
+        run: |
+          perl -0pi -e 's/glassRef\.current = FX\.glass = g;/window.__g = glassRef.current = FX.glass = g;/; s/const stats = \{/const stats = window.__stats = {/' ui/app.js ui/glass.js
+          cat > dbg.html <<'H'
+          <script>
+          window.__e=[];for(const k of ['error','warn']){const o=console[k];console[k]=(...a)=>{__e.push(k+': '+a.map(x=>x&&x.stack?x.message+' '+x.stack:String(x)).join(' '));o(...a)}}
+          addEventListener('error',e=>__e.push('ERR '+e.message+' '+e.filename+':'+e.lineno));addEventListener('unhandledrejection',e=>__e.push('REJ '+(e.reason&&e.reason.message||e.reason)));
+          let raf=0;(function t(){raf++;requestAnimationFrame(t)})();
+          setTimeout(async()=>{const L=[];const T=async(n,f)=>{const t=performance.now();let r;try{r=await Promise.race([f(),new Promise((_,n)=>setTimeout(()=>n(new Error('TIMEOUT')),4000))])}catch(e){r='FAILED '+(e&&e.message||e)}L.push(n+': '+r+' ('+Math.round(performance.now()-t)+' ms)')};
+          const s=await __TAURI__.core.invoke('snapshot');const p=s.days[0]&&s.days[0].images[0];const u=p&&__TAURI__.core.convertFileSrc(p,'img');
+          L.push('days '+s.days.length+' '+u);L.push('raf '+raf+' vis '+document.visibilityState+' mode '+(window.__g?__g.mode:'no engine')+' stats '+JSON.stringify(window.__stats));L.push('html '+document.documentElement.className+' rt '+matchMedia('(prefers-reduced-transparency: reduce)').matches);
+          const c=document.querySelector('canvas');if(c){const g=c.getContext('webgl');L.push('canvas '+c.width+'x'+c.height+' '+c.style.cssText+' lost '+(g&&g.isContextLost())+' err '+(g&&g.getError())+' '+(g&&g.getParameter(g.RENDERER))+' root '+c.parentElement.className)}
+          let b;await T('fetch',async()=>{const r=await fetch(u);b=await r.blob();return r.status+' '+b.size});await T('ipc',async()=>{const r=await __TAURI__.core.invoke('image_bytes',{url:u});b=b||new Blob([r]);return r.byteLength});
+          await T('bitmap',async()=>{const m=await createImageBitmap(b);return m.width+'x'+m.height});await T('img cors',()=>new Promise((y,n)=>{const i=new Image();i.crossOrigin='anonymous';i.onload=()=>y(i.width);i.onerror=()=>n(new Error('error'));i.src=u}));await T('img plain',()=>new Promise((y,n)=>{const i=new Image();i.onload=()=>y(i.width);i.onerror=()=>n(new Error('error'));i.src=u}));
+          const d=document.createElement('pre');d.style.cssText='position:fixed;z-index:999;left:20px;right:20px;top:170px;font:11px monospace;background:#fff;color:#000;white-space:pre-wrap;margin:0;padding:6px';d.textContent=L.concat(__e).join('\n');document.body.append(d);setTimeout(()=>d.remove(),14000)},5000);
+          </script>
+          H
+          perl -0pi -e 'BEGIN{local $/;open F,"dbg.html";$d=<F>} s/<body>/"<body>".$d/e' ui/index.html
       - run: sw_vers; xcrun --show-sdk-version; cargo build --locked
       - name: Pictures of the window
         run: |
@@ -24,7 +42,7 @@ jobs:
           echo '{"x":20,"y":40,"w":980,"h":660,"maximized":false}' > "$BDD_HOME/window.json"
           brew install cliclick >/dev/null 2>&1 || true
           target/debug/bing-dynamic-desktop --settings > app.log 2>&1 & P=$!
-          sleep 15; screencapture -x shots/1-overview.png; cat "$BDD_HOME/window.json" 2>/dev/null || true
+          sleep 14; screencapture -x shots/0-debug.png; sleep 20; screencapture -x shots/1-overview.png; cat "$BDD_HOME/window.json" 2>/dev/null || true
           cat > win.swift <<'S'
           import CoreGraphics
           let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
