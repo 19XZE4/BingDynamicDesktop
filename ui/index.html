@@ -120,6 +120,9 @@ a{color:#9fb4ff}a:hover{color:#c6d2ff}
 .wk{transition:transform .35s var(--ease-out), background .2s ease}
 .wkpanel{transition:transform .35s var(--ease-out), visibility 0s linear .35s}
 .wkpanel[aria-hidden=false]{transition:transform .35s var(--ease-out), visibility 0s}
+.wkpanel{cursor:grab;touch-action:none}
+.wkpanel.dragging,.wkpanel.dragging *{cursor:grabbing !important}
+.wkpanel.dragging .wkstrip,.wkpanel.dragging .wkstrip>button{transition:none !important}
 /* The edit and Settings buttons beside the timeline. */
 .side{--btn-bg:rgba(255,255,255,0.16);--btn-bg-hover:rgba(255,255,255,0.26);border-radius:var(--r-md);border-color:rgba(255,255,255,0.3);-webkit-backdrop-filter:var(--panel-blur);backdrop-filter:var(--panel-blur);box-shadow:0 8px 20px rgba(0,0,0,0.38)}
 
