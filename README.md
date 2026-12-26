@@ -83,7 +83,7 @@ itself still needs the app; it doesn't replace it.
   day. *Restore removed times* brings them back (hover it to pick one). *Match the sun again*
   undoes hand-set times. All of this is saved.
 * **Past week** (button at the top): the last days' pictures, oldest on the left. Click one to
-  see its set.
+  see its set, or drag the row sideways to spin through them.
 * Under the timeline: what the AI is doing, *Pause/Resume*, and *Remake today's set*.
 
 ### Settings

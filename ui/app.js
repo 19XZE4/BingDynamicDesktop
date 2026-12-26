@@ -397,6 +397,7 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const sent = useRef(snap.status.held || null);
   const fade = useRef({ layers: [], n: 0 });
   const pill = useRef({ at: null, n: 0 });
+  const weekRef = useRef(null), stripRef = useRef(null); // dragging the past week strip
   const [, force] = useState(0);
   const [barW, setBarW] = useState(1130);
   useEffect(() => {
@@ -685,15 +686,59 @@ function Overview({ snap, cfg, setCfg, setPage }) {
   const activeJ = n - 1 - dayI;
   const PITCH = 186, ITEM_W = 156;
   const stripW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  // Where the strip is, counted in pictures: a whole number at rest, in between while it's dragged.
+  const stripDrag = st.drag === 'week';
+  const stripPos = stripDrag ? st.weekPos : activeJ;
+  const stripX = (pos) => stripW / 2 - ITEM_W / 2 - pos * PITCH - (MAC ? 10 : 0);
   const strip = days.map((d, i) => ({ d, i })).reverse().map(({ d, i }, j) => {
-    const dist = Math.abs(j - activeJ);
+    const dist = Math.abs(j - stripPos);
+    const scale = dist < 1 ? 1.32 - 0.22 * dist : Math.max(1, 1.2 - 0.1 * dist);
     const nm = dayNames(d.date);
     return {
       i, name: nm.name, date: nm.date, title: d.title || '', url: imgUrl(d.images[idx], true, d.versions && d.versions[idx]),
-      place: `left:${j * PITCH}px;transform:scale(${dist === 0 ? 1.32 : dist === 1 ? 1.1 : 1});opacity:${dist > 3 ? 0.55 : 1}`,
-      cap: dist === 0 ? 'opacity:1' : 'opacity:0.75',
+      place: `left:${j * PITCH}px;transform:scale(${scale});opacity:${dist > 3 ? Math.max(0.55, 1 - 0.45 * (dist - 3)) : 1}`,
+      cap: dist < 0.5 ? 'opacity:1' : 'opacity:0.75',
     };
   });
+  // Drag the strip like a wheel: it follows the pointer, a flick carries it on, and it settles on
+  // the nearest picture. A press that doesn't move is still a click on that picture.
+  const weekDown = (e) => {
+    weekRef.current = null;
+    if (e.button !== 0 || !e.isPrimary || n < 2 || e.target.closest('.btn')) return;
+    weekRef.current = { id: e.pointerId, x0: e.clientX, on: false, trail: [{ t: e.timeStamp, x: e.clientX }] };
+  };
+  const weekMove = (e) => {
+    const w = weekRef.current;
+    if (!w || w.id !== e.pointerId || w.done) return;
+    if (!(e.buttons & 1)) { weekUp(e); return; } // let go outside the window
+    if (!w.on) {
+      if (Math.abs(e.clientX - w.x0) < 5) return;
+      // Pick the strip up where it is now, even if it's still sliding.
+      w.on = true;
+      w.x0 += Math.sign(e.clientX - w.x0) * 5; // no jump as it starts
+      w.pos0 = (stripX(0) - new DOMMatrixReadOnly(getComputedStyle(stripRef.current).transform).m41) / PITCH;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    }
+    let pos = w.pos0 - (e.clientX - w.x0) / PITCH;
+    // Past either end it gives a little, then springs back.
+    if (pos < 0) pos = -0.4 * (1 - Math.exp(pos)); else if (pos > n - 1) pos = n - 1 + 0.4 * (1 - Math.exp(n - 1 - pos));
+    w.pos = pos;
+    w.trail = [...w.trail.filter((q) => e.timeStamp - q.t < 90), { t: e.timeStamp, x: e.clientX }];
+    set({ drag: 'week', weekPos: pos, ...pickDay(n - 1 - Math.max(0, Math.min(n - 1, Math.round(pos)))) });
+  };
+  const weekUp = (e) => {
+    const w = weekRef.current;
+    if (!w || w.id !== e.pointerId || w.done) return;
+    if (!w.on) { weekRef.current = null; return; }
+    w.done = true; // kept until the next press, so the click that follows a drag is ignored
+    setTimeout(() => { if (weekRef.current === w) weekRef.current = null; }, 0);
+    const from = w.trail.find((q) => e.timeStamp - q.t < 90);
+    const last = w.trail[w.trail.length - 1];
+    const speed = from && last.t > from.t ? (last.x - from.x) / (last.t - from.t) : 0; // px per ms
+    const to = Math.max(0, Math.min(n - 1, Math.round(w.pos - (speed * 220) / PITCH)));
+    set({ drag: null, weekPos: undefined, ...pickDay(n - 1 - to) });
+  };
+  const weekClick = (e) => { if (weekRef.current && weekRef.current.on) { e.preventDefault(); e.stopPropagation(); } };
   const dn = day ? dayNames(day.date) : { name: '', date: '' };
   const nowD = new Date();
   const todayLine = `${WEEKDAYS[nowD.getDay()]}, ${MONTHS[nowD.getMonth()]} ${nowD.getDate()}`;
@@ -813,12 +858,12 @@ function Overview({ snap, cfg, setCfg, setPage }) {
       </div>
     </div>
 
-    <div class="wkpanel" aria-hidden=${!topOpen} style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); -webkit-backdrop-filter: var(--pop-blur); backdrop-filter: var(--pop-blur); border-bottom: 1px solid var(--pop-border); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transform: translateY(${topOpen ? '0' : '-100%'}); visibility: ${topOpen ? 'visible' : 'hidden'}">
-      <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: var(--fs-sm); color: #d5dae6"><span style=${MAC ? 'margin-left: 66px' : ''}><strong style="color: #ffffff">Past week</strong> · older ← → newer · each shown at ${p.label}</span><span style=${MAC ? '' : 'margin-right: 150px'}>Kept for ${cfg.keep_days} days (change in Settings)</span></div>
+    <div class=${'wkpanel' + (stripDrag ? ' dragging' : '')} onPointerDown=${weekDown} onPointerMove=${weekMove} onPointerUp=${weekUp} onPointerCancel=${weekUp} onLostPointerCapture=${weekUp} onClickCapture=${weekClick} aria-hidden=${!topOpen} style="position: absolute; z-index: 7; left: 0; right: 0; top: 0; height: 262px; background: rgba(14,17,26,0.6); -webkit-backdrop-filter: var(--pop-blur); backdrop-filter: var(--pop-blur); border-bottom: 1px solid var(--pop-border); box-shadow: 0 14px 40px rgba(0,0,0,0.45); overflow: hidden; transform: translateY(${topOpen ? '0' : '-100%'}); visibility: ${topOpen ? 'visible' : 'hidden'}">
+      <div style="position: absolute; left: 30px; right: 30px; top: 12px; display: flex; justify-content: space-between; font-size: var(--fs-sm); color: #d5dae6"><span style=${MAC ? 'margin-left: 66px' : ''}><strong style="color: #ffffff">Past week</strong> · drag or click · older ← → newer · each shown at ${p.label}</span><span style=${MAC ? '' : 'margin-right: 150px'}>Kept for ${cfg.keep_days} days (change in Settings)</span></div>
       ${dayI > 0 ? html`<button class="jump btn btn-pill btn-sm" onClick=${() => set({ dayKey: undefined })} style="position: absolute; z-index: 3; top: 34px; left: 50%; transform: translateX(-50%); --btn-bg: rgba(255,255,255,0.16); --btn-bg-hover: rgba(255,255,255,0.28)">Jump to latest <${Icon} d="M5 5l7 7-7 7M13 5l7 7-7 7" size="12" sw="2.4" /></button>` : null}
       <button class="btn btn-icon btn-round" aria-label="Older wallpaper" disabled=${dayI >= n - 1} onClick=${() => set(pickDay(Math.min(n - 1, dayI + 1)))} style="position: absolute; top: 74px; width: 44px; height: 44px; z-index: 2; left: 20px; ${dayI < n - 1 ? '' : 'opacity: 0.3'}"><${Icon} d="M15 5l-7 7 7 7" size="22" sw="2.2" /></button>
       <button class="btn btn-icon btn-round" aria-label="Newer wallpaper" disabled=${dayI <= 0} onClick=${() => set(pickDay(dayI - 1))} style="position: absolute; top: 74px; width: 44px; height: 44px; z-index: 2; right: 20px; ${dayI > 0 ? '' : 'opacity: 0.3'}"><${Icon} d="M9 5l7 7-7 7" size="22" sw="2.2" /></button>
-      <div class="wkstrip" style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripW / 2 - ITEM_W / 2 - activeJ * PITCH - (MAC ? 10 : 0)}px)">
+      <div ref=${stripRef} class="wkstrip" style="position: absolute; left: 0; top: 64px; height: 160px; width: 100%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1); transform: translateX(${stripX(stripPos)}px)">
         ${strip.map((d) => html`<button key=${d.i} onClick=${() => set(pickDay(d.i))} aria-label=${`Use ${d.date} image, ${d.title}`} style="position: absolute; top: 18px; width: 156px; padding: 0; border: 0; background: transparent; color: #ffffff; cursor: pointer; text-align: center; font-family: inherit; transform-origin: 50% 40%; transition: transform 0.5s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.5s; ${d.place}">
             <div style="position: relative; height: 88px; border-radius: var(--r-md); overflow: hidden; box-shadow: 0 8px 20px rgba(0,0,0,0.5); background: ${p.sky} center/cover"><div style="position: absolute; inset: 0; background: url('${d.url}') center/cover"></div></div>
             <div style="margin-top: 5px; font-size: var(--fs-sm); font-weight: 600; transition: opacity 0.5s; ${d.cap}">${d.name}</div>
